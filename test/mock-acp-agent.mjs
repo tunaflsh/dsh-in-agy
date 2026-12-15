@@ -47,7 +47,10 @@ rl.on("line", async (line) => {
       result: {
         protocolVersion: 1,
         agentInfo: { name: "mock-dsh-acp", version: "0.1.0" },
-        agentCapabilities: { loadSession: false },
+        agentCapabilities: {
+          loadSession: false,
+          promptCapabilities: { image: true, audio: false, embeddedContext: false },
+        },
       },
     });
     return;
@@ -62,14 +65,66 @@ rl.on("line", async (line) => {
         sessionId
       );
     }
-    sessions.set(sessionId, {
+    const buildOptions = (s) => [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: s.modelValue,
+        options: [
+          {
+            group: "deepseek-official",
+            name: "DeepSeek API",
+            options: [
+              { value: '["deepseek-official","deepseek-v4-flash"]', name: "deepseek-v4-flash" },
+              { value: '["deepseek-official","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" },
+              { value: '["deepseek-official","deepseek-v4-pro"]', name: "DeepSeek-V4-Pro" },
+            ],
+          },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        name: "Reasoning effort",
+        category: "thought_level",
+        type: "select",
+        currentValue: s.effort,
+        options: [
+          { value: "off", name: "Off" },
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+          { value: "max", name: "Max" },
+        ],
+      },
+    ];
+    const sess = {
       cwd: msg.params.cwd,
       history: [],
-    });
+      modelValue: '["deepseek-official","deepseek-v4-flash"]',
+      effort: "high",
+      buildOptions,
+    };
+    sessions.set(sessionId, sess);
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId },
+      result: { sessionId, configOptions: buildOptions(sess) },
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    const sess = sessions.get(msg.params?.sessionId);
+    if (msg.params?.configId === "model") {
+      sess.modelValue = msg.params.value;
+    } else if (msg.params?.configId === "reasoning_effort") {
+      sess.effort = msg.params.value;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions: sess.buildOptions(sess) },
     });
     return;
   }
@@ -92,8 +147,33 @@ rl.on("line", async (line) => {
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
     const sess = sessions.get(sid);
-    const text = (msg.params.prompt || []).map((p) => p.text || "").join("\n");
+    const blocks = msg.params.prompt || [];
+    const text = blocks.filter((p) => p.type === "text").map((p) => p.text || "").join("\n");
+    const imageBlocks = blocks.filter((p) => p.type === "image");
     sess.history.push(text);
+
+    if (imageBlocks.length > 0) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `Received ${imageBlocks.length} image(s): ${imageBlocks.map((b) => b.mimeType).join(",")}`,
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn" },
+      });
+      return;
+    }
 
     send({
       jsonrpc: "2.0",

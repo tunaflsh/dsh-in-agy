@@ -37,6 +37,25 @@ const TOOLS = [
           description:
             "How to answer ACP session/request_permission prompts: auto_allow (default, for coding and test runs), read_only (allow inspection/search only), or deny.",
         },
+        provider: {
+          type: "string",
+          default: "deepseek-official",
+          description:
+            "DeepSeek provider ID configured in dsh (default: deepseek-official).",
+        },
+        model: {
+          type: "string",
+          default: "deepseek-flash",
+          description:
+            "Model ID to select via ACP configOptions (default: deepseek-flash, i.e., DeepSeek-V4.1-Flash; e.g., deepseek-v4-pro).",
+        },
+        reasoning_effort: {
+          type: "string",
+          enum: ["off", "low", "high", "max"],
+          default: "max",
+          description:
+            "Reasoning effort level selected via ACP configOptions (default: max).",
+        },
         patch_path: {
           type: "string",
           description: "Optional absolute path to a dsh YAML patch file passed via --patch.",
@@ -70,6 +89,12 @@ const TOOLS = [
         prompt: {
           type: "string",
           description: "Task instructions or follow-up feedback for dsh.",
+        },
+        images: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional absolute paths to local image files (.png, .jpg, .jpeg, .webp, .gif) attached natively as ACP image prompt blocks for vision tasks.",
         },
         wait_seconds: {
           type: "number",
@@ -194,6 +219,9 @@ async function handleToolCall(name, args = {}) {
         cwd: args.cwd,
         label: args.label,
         permissionMode: args.permission_mode || "auto_allow",
+        provider: args.provider,
+        model: args.model,
+        reasoningEffort: args.reasoning_effort,
         patchPath: args.patch_path,
         isolateHome: args.isolate_home !== false,
         env: args.env,
@@ -207,7 +235,7 @@ async function handleToolCall(name, args = {}) {
       }
       const session = manager.getSession(args.session_id);
       const waitSeconds = clampWait(args.wait_seconds, 45, 0, 240);
-      session.startPrompt(String(args.prompt));
+      session.startPrompt(String(args.prompt), args.images || []);
       await session.waitForTurn(waitSeconds);
       return toolJson(await session.snapshot(true));
     }

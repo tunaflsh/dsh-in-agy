@@ -113,6 +113,12 @@ try {
   const sid = created.data.session_id;
   assert.equal(created.data.state, "idle");
   assert.equal(created.data.isolated_home, true);
+  assert.deepEqual(created.data.model, {
+    provider: "deepseek-official",
+    model: "deepseek-flash",
+  });
+  assert.equal(created.data.reasoning_effort, "max");
+  assert.equal(created.data.image_prompts_supported, true);
 
   const turn1 = await callTool("dsh_prompt", {
     session_id: sid,
@@ -181,13 +187,37 @@ try {
   assert.equal(closed.data.closed, true);
   assert.equal(fs.existsSync(isolatedDir), false, "Isolated DSH_HOME should be cleaned up");
 
-  // Test 7: read_only permission mode allows reads and denies writes
+  // Test 7: read_only permission mode + explicit model/effort override + image attachment
   const roSession = await callTool("dsh_session_create", {
     cwd: fakeRepo,
     label: "reviewer",
     permission_mode: "read_only",
+    model: "deepseek-v4-pro",
+    reasoning_effort: "low",
   });
   const roSid = roSession.data.session_id;
+  assert.deepEqual(roSession.data.model, {
+    provider: "deepseek-official",
+    model: "deepseek-v4-pro",
+  });
+  assert.equal(roSession.data.reasoning_effort, "low");
+
+  const samplePng = path.join(testRoot, "pixel.png");
+  fs.writeFileSync(
+    samplePng,
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64"
+    )
+  );
+  const imgTurn = await callTool("dsh_prompt", {
+    session_id: roSid,
+    prompt: "Inspect this screenshot",
+    images: [samplePng],
+    wait_seconds: 5,
+  });
+  assert.equal(imgTurn.isError, false);
+  assert.match(imgTurn.data.current_turn.output, /Received 1 image\(s\): image\/png/);
 
   const roRead = await callTool("dsh_prompt", {
     session_id: roSid,

@@ -41,6 +41,72 @@ const SKIP_STAGING_EXTS = new Set([
   ".sock",
 ]);
 
+const IMAGE_MIME_BY_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function loadImageContentBlocks(imagePaths) {
+  if (!Array.isArray(imagePaths) || imagePaths.length === 0) return [];
+  const blocks = [];
+  for (const rawPath of imagePaths) {
+    const absPath = path.resolve(String(rawPath));
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+      throw new Error(`Image file does not exist: ${absPath}`);
+    }
+    const ext = path.extname(absPath).toLowerCase();
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (!mimeType) {
+      throw new Error(
+        `Unsupported image format '${ext}' for ${absPath}. Supported: ${Object.keys(IMAGE_MIME_BY_EXT).join(", ")}`
+      );
+    }
+    const data = fs.readFileSync(absPath).toString("base64");
+    blocks.push({ type: "image", mimeType, data });
+  }
+  return blocks;
+}
+
+function getConfigOption(configOptions, id) {
+  if (!Array.isArray(configOptions)) return null;
+  return configOptions.find((opt) => opt && opt.id === id) || null;
+}
+
+function parseModelSelectionValue(rawValue) {
+  if (typeof rawValue !== "string") return null;
+  try {
+    const parsed = JSON.parse(rawValue);
+    if (Array.isArray(parsed) && parsed.length === 2) {
+      return { provider: String(parsed[0]), model: String(parsed[1]) };
+    }
+  } catch {
+    // Non-tuple model value.
+  }
+  return { model: rawValue };
+}
+
+function collectModelValues(modelOption) {
+  const values = new Set();
+  if (!modelOption || !Array.isArray(modelOption.options)) return values;
+  for (const item of modelOption.options) {
+    if (Array.isArray(item?.options)) {
+      for (const sub of item.options) {
+        if (typeof sub?.value === "string") values.add(sub.value);
+      }
+    } else if (typeof item?.value === "string") {
+      values.add(item.value);
+    }
+  }
+  return values;
+}
+
 function truncateTail(str, maxChars) {
   if (str.length <= maxChars) return str;
   return `[...truncated ${str.length - maxChars} chars...]\n` + str.slice(-maxChars);
@@ -265,6 +331,12 @@ class AcpSession {
     this.command = options.command || process.env.DSH_COMMAND || "dsh";
     this.profile = options.profile || process.env.DSH_ACP_PROFILE || "acp";
     this.patchPath = options.patchPath || process.env.DSH_ACP_PATCH || "";
+    this.requestedProvider =
+      options.provider ?? process.env.DSH_DEFAULT_PROVIDER ?? "deepseek-official";
+    this.requestedModel =
+      options.model ?? process.env.DSH_DEFAULT_MODEL ?? "deepseek-flash";
+    this.requestedReasoningEffort =
+      options.reasoningEffort ?? process.env.DSH_DEFAULT_REASONING_EFFORT ?? "max";
     this.isolateHome = options.isolateHome !== false;
     this.extraEnv = options.env || {};
     this.createdAt = new Date().toISOString();
@@ -279,6 +351,7 @@ class AcpSession {
     this.acpSessionId = null;
     this.agentInfo = null;
     this.agentCapabilities = null;
+    this.configOptions = [];
     this.state = "starting"; // starting | idle | running | closed | error
     this.exitInfo = null;
 
@@ -403,10 +476,75 @@ class AcpSession {
         throw new Error(`ACP session/new did not return a sessionId: ${JSON.stringify(sessionResult)}`);
       }
       this.acpSessionId = sessionResult.sessionId;
+      this.configOptions = Array.isArray(sessionResult.configOptions)
+        ? sessionResult.configOptions
+        : [];
+      await this.applyInitialConfigOptions(initTimeoutMs);
       this.state = "idle";
     } catch (err) {
       await this.close();
       throw err;
+    }
+  }
+
+  async setConfigOption(configId, value, timeoutMs = 15_000) {
+    const res = await this.sendRequest(
+      "session/set_config_option",
+      {
+        sessionId: this.acpSessionId,
+        configId,
+        value,
+      },
+      timeoutMs
+    );
+    if (Array.isArray(res?.configOptions)) {
+      this.configOptions = res.configOptions;
+    }
+    return this.configOptions;
+  }
+
+  async applyInitialConfigOptions(timeoutMs) {
+    if (!Array.isArray(this.configOptions) || this.configOptions.length === 0) {
+      return;
+    }
+
+    const modelOption = getConfigOption(this.configOptions, "model");
+    if (modelOption && this.requestedProvider && this.requestedModel) {
+      const targetValue = JSON.stringify([this.requestedProvider, this.requestedModel]);
+      if (modelOption.currentValue !== targetValue) {
+        const deadline = Date.now() + 4000;
+        let applied = false;
+        let lastErr = null;
+        while (Date.now() <= deadline && !applied) {
+          try {
+            await this.setConfigOption("model", targetValue, timeoutMs);
+            applied = true;
+          } catch (err) {
+            lastErr = err;
+            const currentValues = collectModelValues(
+              getConfigOption(this.configOptions, "model")
+            );
+            if (currentValues.has(targetValue)) break;
+            await sleep(400);
+          }
+        }
+        if (!applied && lastErr) {
+          throw lastErr;
+        }
+      }
+    }
+
+    const effortOption = getConfigOption(this.configOptions, "reasoning_effort");
+    if (
+      effortOption &&
+      this.requestedReasoningEffort &&
+      effortOption.currentValue !== this.requestedReasoningEffort
+    ) {
+      await this.setConfigOption(
+        "reasoning_effort",
+        this.requestedReasoningEffort,
+        timeoutMs
+      );
     }
   }
 
@@ -527,6 +665,8 @@ class AcpSession {
       }
     } else if (kind === "plan") {
       turn.plan = update.entries || update.plan || update;
+    } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+      this.configOptions = update.configOptions;
     }
   }
 
@@ -571,7 +711,7 @@ class AcpSession {
     }
   }
 
-  startPrompt(promptText) {
+  startPrompt(promptText, imagePaths = []) {
     if (this.state === "closed" || this.state === "error") {
       throw new Error(`Session ${this.id} is not active (state=${this.state})`);
     }
@@ -581,9 +721,20 @@ class AcpSession {
       );
     }
 
+    const imageBlocks = loadImageContentBlocks(imagePaths);
+    if (
+      imageBlocks.length > 0 &&
+      this.agentCapabilities?.promptCapabilities?.image === false
+    ) {
+      throw new Error(
+        "Active dsh ACP session reports promptCapabilities.image=false. Ensure the ACP profile is configured with a vision-capable model such as deepseek-flash."
+      );
+    }
+
     const turn = {
       turnId: `turn_${this.turns.length + 1}`,
       prompt: promptText,
+      imageCount: imageBlocks.length,
       status: "running", // running | completed | cancelled | error
       startedAt: new Date().toISOString(),
       startedMs: Date.now(),
@@ -602,9 +753,11 @@ class AcpSession {
     this.activeTurn = turn;
     this.state = "running";
 
+    const promptBlocks = [{ type: "text", text: promptText }, ...imageBlocks];
+
     this.sendRequest("session/prompt", {
       sessionId: this.acpSessionId,
-      prompt: [{ type: "text", text: promptText }],
+      prompt: promptBlocks,
     })
       .then((result) => {
         const stopReason = result?.stopReason || "end_turn";
@@ -679,6 +832,9 @@ class AcpSession {
         )
       : 0;
 
+    const modelOption = getConfigOption(this.configOptions, "model");
+    const effortOption = getConfigOption(this.configOptions, "reasoning_effort");
+
     const result = {
       session_id: this.id,
       acp_session_id: this.acpSessionId,
@@ -687,6 +843,10 @@ class AcpSession {
       state: this.state,
       permission_mode: this.permissionMode,
       isolated_home: this.isolateHome,
+      model: modelOption ? parseModelSelectionValue(modelOption.currentValue) : undefined,
+      reasoning_effort: effortOption ? effortOption.currentValue : undefined,
+      image_prompts_supported:
+        this.agentCapabilities?.promptCapabilities?.image ?? undefined,
       turn_count: this.turns.length,
       agent_info: this.agentInfo || undefined,
       exit_info: this.exitInfo || undefined,

@@ -12,11 +12,13 @@ Use the `dsh_mcp` server (`dsh_session_create`, `dsh_prompt`, `dsh_wait`, `dsh_s
 
 1. **Confirm the target directory (`cwd`).** Pass the exact absolute path where `dsh` should operate.
 2. **Start a persistent session via `dsh_session_create`:**
+   - Defaults to `provider: "deepseek-official"`, `model: "deepseek-flash"` (`DeepSeek-V4.1-Flash`), and `reasoning_effort: "max"`. Override `model` (for example, `"deepseek-v4-pro"`) or `reasoning_effort` (`"off"`, `"low"`, `"high"`, `"max"`) per session when needed.
    - For editing and running tests: set `permission_mode: "auto_allow"` and `isolate_home: true`.
    - For code review, investigation, or second opinions: set `permission_mode: "read_only"`.
    - Set `label` to a short task or worker name so concurrent sessions stay identifiable in `dsh_status`.
 3. **Send a concrete, self-contained prompt via `dsh_prompt`:**
    - State file scope, constraints, acceptance criteria, and any verification commands `dsh` should run.
+   - For vision tasks (UI screenshots, diagrams, visual diffs), pass absolute image file paths in `images` to send them as native ACP image blocks to `DeepSeek-V4.1-Flash`.
    - Use `wait_seconds` between `45` and `120` depending on task size, or `0` to start asynchronously.
 4. **Handle long turns without timing out:**
    - If `dsh_prompt` returns `current_turn.status === "running"`, call `dsh_wait` with `wait_seconds: 60` to `120` until `status` is `"completed"`, `"cancelled"`, or `"error"`.
