@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { callDaemon } from "../server/socket-client.mjs";
+import { resolveSocketPath } from "../server/daemon.mjs";
+
+function usage() {
+  process.stderr.write(
+    [
+      "Usage: dsh-ctl <command> [options]",
+      "",
+      "Commands:",
+      "  create --cwd <dir> [--label <name>] [--permission auto_allow|read_only|deny]",
+      "         [--provider <id>] [--model <id>] [--effort off|low|high|max]",
+      "         [--patch <file>] [--no-isolate]",
+      "  prompt <session_id> <text | -> [--image <file> ...] [--wait <sec>]",
+      "  wait <session_id> [--wait <sec>]",
+      "  status [<session_id>] [--git]",
+      "  cancel <session_id>",
+      "  close <session_id>",
+      "  stop-daemon",
+      "",
+    ].join("\n")
+  );
+}
+
+function parseFlags(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (!tok.startsWith("--")) {
+      positional.push(tok);
+      continue;
+    }
+    const key = tok.slice(2);
+    if (key === "no-isolate" || key === "git" || key === "help") {
+      flags[key] = true;
+      continue;
+    }
+    const val = argv[++i];
+    if (val === undefined) {
+      throw new Error(`Missing value for --${key}`);
+    }
+    if (key === "image") {
+      if (!flags.image) flags.image = [];
+      flags.image.push(val);
+    } else {
+      flags[key] = val;
+    }
+  }
+  return { positional, flags };
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
+    usage();
+    process.exit(0);
+  }
+
+  const { positional, flags } = parseFlags(rest);
+  let result;
+
+  switch (cmd) {
+    case "create": {
+      const cwd = path.resolve(flags.cwd || positional[0] || process.cwd());
+      const args = {
+        cwd,
+        label: flags.label,
+        permission_mode: flags.permission || "auto_allow",
+        provider: flags.provider,
+        model: flags.model,
+        reasoning_effort: flags.effort,
+        patch_path: flags.patch,
+        isolate_home: !flags["no-isolate"],
+      };
+      result = await callDaemon("dsh_session_create", args);
+      break;
+    }
+
+    case "prompt": {
+      const sessionId = positional[0];
+      let promptText = positional.slice(1).join(" ");
+      if (!sessionId) throw new Error("Usage: dsh-ctl prompt <session_id> <text | ->");
+      if (promptText === "-" || (!promptText && !process.stdin.isTTY)) {
+        promptText = fs.readFileSync(0, "utf8").trim();
+      }
+      if (!promptText) throw new Error("Prompt text is required (pass inline or via stdin '-')");
+      const waitSeconds = flags.wait !== undefined ? Number(flags.wait) : 45;
+      result = await callDaemon("dsh_prompt", {
+        session_id: sessionId,
+        prompt: promptText,
+        images: flags.image || [],
+        wait_seconds: waitSeconds,
+      });
+      break;
+    }
+
+    case "wait": {
+      const sessionId = positional[0];
+      if (!sessionId) throw new Error("Usage: dsh-ctl wait <session_id> [--wait <sec>]");
+      const waitSeconds = flags.wait !== undefined ? Number(flags.wait) : 60;
+      result = await callDaemon("dsh_wait", {
+        session_id: sessionId,
+        wait_seconds: waitSeconds,
+      });
+      break;
+    }
+
+    case "status": {
+      const sessionId = positional[0];
+      result = await callDaemon(
+        "dsh_status",
+        {
+          ...(sessionId ? { session_id: sessionId } : {}),
+          include_git: Boolean(flags.git),
+        },
+        { autoStart: false }
+      ).catch((err) => {
+        if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+          return { sessions: [], daemon_running: false, socket: resolveSocketPath() };
+        }
+        throw err;
+      });
+      break;
+    }
+
+    case "cancel": {
+      const sessionId = positional[0];
+      if (!sessionId) throw new Error("Usage: dsh-ctl cancel <session_id>");
+      result = await callDaemon("dsh_cancel", { session_id: sessionId }, { autoStart: false });
+      break;
+    }
+
+    case "close": {
+      const sessionId = positional[0];
+      if (!sessionId) throw new Error("Usage: dsh-ctl close <session_id>");
+      result = await callDaemon(
+        "dsh_session_close",
+        { session_id: sessionId },
+        { autoStart: false }
+      );
+      break;
+    }
+
+    case "stop-daemon": {
+      result = await callDaemon("daemon_shutdown", {}, { autoStart: false }).catch((err) => {
+        if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+          return { stopping: false, already_stopped: true };
+        }
+        throw err;
+      });
+      break;
+    }
+
+    default:
+      usage();
+      throw new Error(`Unknown command: ${cmd}`);
+  }
+
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+}
+
+main().catch((err) => {
+  process.stderr.write(JSON.stringify({ error: err?.message || String(err) }) + "\n");
+  process.exit(1);
+});

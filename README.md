@@ -4,13 +4,14 @@ Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into any 
 
 ## What It Provides
 
-- **MCP Server (`dsh_mcp`):**
-  - `dsh_session_create`: Spawns a persistent `dsh --profile acp` subprocess bound to a target `cwd` with an isolated temporary `DSH_HOME` by default. Selects `provider` (default `deepseek-official`), `model` (default `deepseek-flash` / DeepSeek-V4.1-Flash), and `reasoning_effort` (default `max`) via ACP `session/set_config_option`.
-  - `dsh_prompt`: Sends an initial task or multi-turn follow-up prompt—plus optional local `images` file paths for vision tasks—into an existing ACP session, waiting up to `wait_seconds` before returning either the completed turn or a live `running` snapshot.
-  - `dsh_wait`: Waits up to `wait_seconds` for an in-flight turn to finish and returns output, tool calls, and a `git status --short` / `git diff --stat` summary.
-  - `dsh_status`: Non-blocking progress and stderr inspection for one or all active sessions.
-  - `dsh_cancel`: Sends ACP `session/cancel` to interrupt a running turn.
-  - `dsh_session_close`: Terminates the `dsh` subprocess and removes its temporary `DSH_HOME`.
+- **MCP Server (`dsh_mcp`) + Companion CLI (`dsh-ctl`):**
+  Both talk to one shared user-private (`0600`) Unix-socket daemon (`server/daemon.mjs`), so sessions created by `/swarm`, `/boost`, or `/teamwork` workers via `dsh-ctl` are visible to the coordinator's `dsh_mcp` tools and protected by the same orphan reaper.
+  - `dsh_session_create` / `dsh-ctl create`: Spawns a persistent `dsh --profile acp` subprocess bound to a target `cwd` with an isolated temporary `DSH_HOME` by default. Selects `provider` (default `deepseek-official`), `model` (default `deepseek-flash` / DeepSeek-V4.1-Flash), and `reasoning_effort` (default `max`) via ACP `session/set_config_option`.
+  - `dsh_prompt` / `dsh-ctl prompt`: Sends an initial task or multi-turn follow-up prompt—plus optional local `images` / `--image` file paths for vision tasks—into an existing ACP session, waiting up to `wait_seconds` before returning either the completed turn or a live `running` snapshot.
+  - `dsh_wait` / `dsh-ctl wait`: Waits up to `wait_seconds` for an in-flight turn to finish and returns output, tool calls, and a `git status --short` / `git diff --stat` summary.
+  - `dsh_status` / `dsh-ctl status`: Non-blocking progress and stderr inspection for one or all active sessions.
+  - `dsh_cancel` / `dsh-ctl cancel`: Sends ACP `session/cancel` to interrupt a running turn.
+  - `dsh_session_close` / `dsh-ctl close`: Terminates the `dsh` subprocess and removes its temporary `DSH_HOME`.
 - **Skill (`dsh`):** Usage guide for driving persistent `dsh` ACP sessions from standalone chats, subagents, or parallel `/swarm` worktrees.
 
 ## Environment Variables (Optional)
@@ -25,6 +26,7 @@ Configure these in `mcp_config.json` under `env` or in your desktop session envi
 - `DSH_DEFAULT_REASONING_EFFORT`: Default ACP reasoning effort (`off`, `low`, `high`, `max`). Defaults to `max`.
 - `DSH_REAP_INTERVAL_MS`: Orphan-reaper check interval in milliseconds. Defaults to `30000`; set `0` to disable. Reaps sessions whose `cwd` worktree was deleted.
 - `DSH_SESSION_IDLE_TTL_MINUTES`: Auto-close idle sessions after this many minutes of inactivity. Defaults to `30`; set `0` to disable.
+- `DSH_SOCKET_PATH`: Override the Unix-socket path for the shared daemon. Defaults to `${XDG_RUNTIME_DIR:-/tmp}/dsh-mcp-<uid>.sock`.
 - `DSH_SOURCE_HOME`: Source directory whose config and credentials are staged into each session's isolated temporary `DSH_HOME`. Defaults to `$DSH_HOME`, then `~/.config/dsh`, then `~/.dsh`.
 - `DSH_EXTRA_ARGS`: Optional extra CLI arguments as a JSON array or whitespace-separated string.
 

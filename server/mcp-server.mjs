@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import readline from "node:readline";
-import { AcpSessionManager } from "./acp-client.mjs";
+import { callDaemon } from "./socket-client.mjs";
 
 const SERVER_INFO = {
   name: "dsh_mcp",
@@ -181,8 +181,6 @@ const TOOLS = [
   },
 ];
 
-const manager = new AcpSessionManager();
-
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
@@ -204,83 +202,26 @@ function toolJson(payload, isError = false) {
   };
 }
 
-function clampWait(value, defaultVal, minVal = 0, maxVal = 240) {
-  if (typeof value !== "number" || Number.isNaN(value)) return defaultVal;
-  return Math.max(minVal, Math.min(maxVal, value));
-}
+const KNOWN_TOOLS = new Set(TOOLS.map((t) => t.name));
 
 async function handleToolCall(name, args = {}) {
-  switch (name) {
-    case "dsh_session_create": {
-      if (!args.cwd || typeof args.cwd !== "string") {
-        throw new Error("Parameter 'cwd' (absolute path) is required.");
-      }
-      const session = await manager.createSession({
-        cwd: args.cwd,
-        label: args.label,
-        permissionMode: args.permission_mode || "auto_allow",
-        provider: args.provider,
-        model: args.model,
-        reasoningEffort: args.reasoning_effort,
-        patchPath: args.patch_path,
-        isolateHome: args.isolate_home !== false,
-        env: args.env,
-      });
-      return toolJson(await session.snapshot(false));
-    }
-
-    case "dsh_prompt": {
-      if (!args.session_id || !args.prompt) {
-        throw new Error("Parameters 'session_id' and 'prompt' are required.");
-      }
-      const session = manager.getSession(args.session_id);
-      const waitSeconds = clampWait(args.wait_seconds, 45, 0, 240);
-      session.startPrompt(String(args.prompt), args.images || []);
-      await session.waitForTurn(waitSeconds);
-      return toolJson(await session.snapshot(true));
-    }
-
-    case "dsh_wait": {
-      if (!args.session_id) {
-        throw new Error("Parameter 'session_id' is required.");
-      }
-      const session = manager.getSession(args.session_id);
-      const waitSeconds = clampWait(args.wait_seconds, 60, 1, 240);
-      await session.waitForTurn(waitSeconds);
-      return toolJson(await session.snapshot(true));
-    }
-
-    case "dsh_status": {
-      if (args.session_id) {
-        const session = manager.getSession(args.session_id);
-        return toolJson(await session.snapshot(Boolean(args.include_git)));
-      }
-      return toolJson({ sessions: await manager.listSnapshots() });
-    }
-
-    case "dsh_cancel": {
-      if (!args.session_id) {
-        throw new Error("Parameter 'session_id' is required.");
-      }
-      const session = manager.getSession(args.session_id);
-      const cancelled = session.cancelActiveTurn();
-      return toolJson({
-        session_id: args.session_id,
-        cancel_sent: cancelled,
-        state: session.state,
-      });
-    }
-
-    case "dsh_session_close": {
-      if (!args.session_id) {
-        throw new Error("Parameter 'session_id' is required.");
-      }
-      return toolJson(await manager.closeSession(args.session_id));
-    }
-
-    default:
-      throw new Error(`Unknown tool: ${name}`);
+  if (!KNOWN_TOOLS.has(name)) {
+    throw new Error(`Unknown tool: ${name}`);
   }
+  const autoStart = name === "dsh_session_create";
+  if (name === "dsh_status" && !args.session_id) {
+    try {
+      const payload = await callDaemon(name, args, { autoStart: false });
+      return toolJson(payload);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+        return toolJson({ sessions: [], daemon_running: false });
+      }
+      throw err;
+    }
+  }
+  const payload = await callDaemon(name, args, { autoStart });
+  return toolJson(payload);
 }
 
 async function handleRequest(msg) {
@@ -356,14 +297,6 @@ rl.on("line", (line) => {
   handleRequest(msg);
 });
 
-let shuttingDown = false;
-async function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  await manager.closeAll();
-  process.exit(0);
-}
-
-rl.on("close", shutdown);
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+rl.on("close", () => process.exit(0));
+process.on("SIGINT", () => process.exit(0));
+process.on("SIGTERM", () => process.exit(0));

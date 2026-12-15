@@ -10,9 +10,11 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
 const mcpServerPath = path.join(pluginRoot, "server", "mcp-server.mjs");
+const dshCtlPath = path.join(pluginRoot, "bin", "dsh-ctl");
 const mockAgentPath = path.join(__dirname, "mock-acp-agent.mjs");
 
 const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-mcp-test-"));
+const testSocketPath = path.join(testRoot, "dsh-test.sock");
 const mockAgentBin = path.join(testRoot, "mock-dsh");
 fs.writeFileSync(
   mockAgentBin,
@@ -44,14 +46,16 @@ try {
   execFileSync("git", ["add", "README.md"], { cwd: fakeRepo });
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: fakeRepo });
 
-  // 3. Spawn MCP server pointing DSH_COMMAND at our mock ACP agent.
+  // 3. Spawn MCP server pointing DSH_COMMAND at our mock ACP agent and isolated socket.
+  const testEnv = {
+    ...process.env,
+    DSH_COMMAND: mockAgentBin,
+    DSH_SOURCE_HOME: fakeSourceHome,
+    DSH_REAP_INTERVAL_MS: "150",
+    DSH_SOCKET_PATH: testSocketPath,
+  };
   const proc = spawn(process.execPath, [mcpServerPath], {
-    env: {
-      ...process.env,
-      DSH_COMMAND: mockAgentBin,
-      DSH_SOURCE_HOME: fakeSourceHome,
-      DSH_REAP_INTERVAL_MS: "150",
-    },
+    env: testEnv,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -270,10 +274,53 @@ try {
     "Orphaned temp DSH_HOME should be cleaned up by reaper"
   );
 
+  // Test 9: dsh-ctl CLI shares the exact same daemon socket as dsh_mcp
+  const cliCreated = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [dshCtlPath, "create", "--cwd", fakeRepo, "--label", "swarm-cli-worker"],
+      { env: testEnv, encoding: "utf8" }
+    )
+  );
+  assert.equal(cliCreated.label, "swarm-cli-worker");
+  assert.deepEqual(cliCreated.model, {
+    provider: "deepseek-official",
+    model: "deepseek-flash",
+  });
+
+  // Coordinator sees the CLI-created session via MCP dsh_status
+  const mcpSeesCli = await callTool("dsh_status", { session_id: cliCreated.session_id });
+  assert.equal(mcpSeesCli.data.label, "swarm-cli-worker");
+
+  // CLI sends prompt and closes session
+  const cliPrompted = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [dshCtlPath, "prompt", cliCreated.session_id, "Hello from CLI", "--wait", "5"],
+      { env: testEnv, encoding: "utf8" }
+    )
+  );
+  assert.equal(cliPrompted.current_turn.status, "completed");
+
+  const cliClosed = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [dshCtlPath, "close", cliCreated.session_id],
+      { env: testEnv, encoding: "utf8" }
+    )
+  );
+  assert.equal(cliClosed.closed, true);
+
+  // Stop isolated test daemon cleanly
+  execFileSync(process.execPath, [dshCtlPath, "stop-daemon"], {
+    env: testEnv,
+    encoding: "utf8",
+  });
+
   proc.stdin.end();
   await new Promise((resolve) => proc.once("close", resolve));
 
-  console.log("ALL 8 INTEGRATION TESTS PASSED");
+  console.log("ALL 9 INTEGRATION TESTS PASSED");
 } finally {
   fs.rmSync(testRoot, { recursive: true, force: true });
 }
