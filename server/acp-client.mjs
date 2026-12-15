@@ -1,0 +1,807 @@
+import { spawn, execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const MAX_STDERR_LINES = 200;
+const MAX_TOOL_EVENTS = 100;
+const MAX_OUTPUT_CHARS = 120_000;
+const MAX_THOUGHT_CHARS = 40_000;
+
+const SKIP_STAGING_DIRS = new Set([
+  "sessions",
+  "session",
+  "logs",
+  "log",
+  "cache",
+  "tmp",
+  "temp",
+  "history",
+  "data",
+  "state",
+  "runtime",
+]);
+
+const SKIP_STAGING_EXTS = new Set([
+  ".db",
+  ".db-shm",
+  ".db-wal",
+  ".sqlite",
+  ".sqlite3",
+  ".sqlite-shm",
+  ".sqlite-wal",
+  ".log",
+  ".lock",
+  ".pid",
+  ".sock",
+]);
+
+function truncateTail(str, maxChars) {
+  if (str.length <= maxChars) return str;
+  return `[...truncated ${str.length - maxChars} chars...]\n` + str.slice(-maxChars);
+}
+
+function parseExtraArgs(raw) {
+  if (!raw) return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) return parsed.map(String);
+  }
+  return trimmed.split(/\s+/).filter(Boolean);
+}
+
+/**
+ * Resolve the user's live dsh config directory without mutating it.
+ */
+export function resolveSourceDshHome() {
+  if (process.env.DSH_SOURCE_HOME) {
+    return process.env.DSH_SOURCE_HOME;
+  }
+  if (process.env.DSH_HOME) {
+    return process.env.DSH_HOME;
+  }
+  const xdgDefault = path.join(os.homedir(), ".config", "dsh");
+  if (fs.existsSync(xdgDefault)) {
+    return xdgDefault;
+  }
+  const legacyDefault = path.join(os.homedir(), ".dsh");
+  if (fs.existsSync(legacyDefault)) {
+    return legacyDefault;
+  }
+  return xdgDefault;
+}
+
+function copyFilteredDir(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+  let entries;
+  try {
+    entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (SKIP_STAGING_DIRS.has(entry.name.toLowerCase())) continue;
+      copyFilteredDir(path.join(srcDir, entry.name), path.join(dstDir, entry.name));
+    } else if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (SKIP_STAGING_EXTS.has(ext)) continue;
+      try {
+        fs.copyFileSync(path.join(srcDir, entry.name), path.join(dstDir, entry.name));
+      } catch {
+        // Ignore unreadable transient files during staging.
+      }
+    }
+  }
+}
+
+/**
+ * Provision an isolated temporary DSH_HOME containing read-only copies of
+ * top-level config/credential files and profiles (never live session state).
+ */
+export function provisionIsolatedDshHome(sourceHome) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-mcp-home-"));
+  try {
+    fs.chmodSync(tempDir, 0o700);
+  } catch {
+    // Best-effort permission tightening.
+  }
+
+  if (!sourceHome || !fs.existsSync(sourceHome)) {
+    return tempDir;
+  }
+
+  let entries;
+  try {
+    entries = fs.readdirSync(sourceHome, { withFileTypes: true });
+  } catch {
+    return tempDir;
+  }
+
+  for (const entry of entries) {
+    const srcPath = path.join(sourceHome, entry.name);
+    const dstPath = path.join(tempDir, entry.name);
+    if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (SKIP_STAGING_EXTS.has(ext)) continue;
+      if (
+        ext === ".yaml" ||
+        ext === ".yml" ||
+        ext === ".json" ||
+        ext === ".toml" ||
+        entry.name.includes("credential") ||
+        entry.name.includes("settings") ||
+        entry.name.includes("config") ||
+        entry.name.includes("auth")
+      ) {
+        try {
+          fs.copyFileSync(srcPath, dstPath);
+        } catch {
+          // Ignore unreadable files.
+        }
+      }
+    } else if (entry.isDirectory() && entry.name === "profiles") {
+      copyFilteredDir(srcPath, dstPath);
+    }
+  }
+
+  return tempDir;
+}
+
+function extractTextFromContent(content) {
+  if (!content) return "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map(extractTextFromContent).filter(Boolean).join("");
+  }
+  if (typeof content === "object") {
+    if (typeof content.text === "string") return content.text;
+    if (content.content) return extractTextFromContent(content.content);
+  }
+  return "";
+}
+
+function isReadOnlyToolRequest(params) {
+  const toolCall = params?.toolCall || {};
+  const kind = String(toolCall.kind || "").toLowerCase();
+  const title = String(toolCall.title || toolCall.name || "").toLowerCase();
+  if (kind === "read" || kind === "search" || kind === "fetch" || kind === "think") {
+    return true;
+  }
+  if (
+    kind === "edit" ||
+    kind === "write" ||
+    kind === "delete" ||
+    kind === "execute" ||
+    kind === "move"
+  ) {
+    return false;
+  }
+  return /^(read|list|search|grep|find|glob|inspect|view|get)\b/.test(title);
+}
+
+function selectPermissionOutcome(params, mode) {
+  const options = Array.isArray(params?.options) ? params.options : [];
+  const findByKind = (kinds) =>
+    options.find((opt) => kinds.includes(String(opt?.kind || "").toLowerCase()));
+  const findByIdRegex = (re) =>
+    options.find((opt) => re.test(String(opt?.optionId || opt?.id || "")));
+
+  const shouldAllow =
+    mode === "auto_allow" || (mode === "read_only" && isReadOnlyToolRequest(params));
+
+  if (shouldAllow) {
+    const picked =
+      findByKind(["allow_always", "allow_once"]) ||
+      findByIdRegex(/allow/i) ||
+      options[0];
+    if (picked && (picked.optionId || picked.id)) {
+      return {
+        outcome: {
+          outcome: "selected",
+          optionId: picked.optionId || picked.id,
+        },
+        decision: "allowed",
+        optionId: picked.optionId || picked.id,
+      };
+    }
+  } else {
+    const picked =
+      findByKind(["reject_once", "reject_always"]) || findByIdRegex(/reject|deny/i);
+    if (picked && (picked.optionId || picked.id)) {
+      return {
+        outcome: {
+          outcome: "selected",
+          optionId: picked.optionId || picked.id,
+        },
+        decision: "denied",
+        optionId: picked.optionId || picked.id,
+      };
+    }
+  }
+
+  return {
+    outcome: { outcome: "cancelled" },
+    decision: "cancelled",
+    optionId: null,
+  };
+}
+
+async function collectGitSummary(cwd) {
+  try {
+    const { stdout: statusOut } = await execFileAsync(
+      "git",
+      ["-c", "color.ui=never", "status", "--short"],
+      { cwd, timeout: 5000 }
+    );
+    const { stdout: diffStatOut } = await execFileAsync(
+      "git",
+      ["-c", "color.ui=never", "diff", "--stat"],
+      { cwd, timeout: 5000 }
+    );
+    return {
+      is_git_repo: true,
+      status_short: statusOut.trim(),
+      diff_stat: diffStatOut.trim(),
+    };
+  } catch {
+    return { is_git_repo: false };
+  }
+}
+
+class AcpSession {
+  constructor(options) {
+    this.id = `dsh_${crypto.randomBytes(6).toString("hex")}`;
+    this.label = options.label || "";
+    this.cwd = path.resolve(options.cwd);
+    this.permissionMode = options.permissionMode || "auto_allow";
+    this.command = options.command || process.env.DSH_COMMAND || "dsh";
+    this.profile = options.profile || process.env.DSH_ACP_PROFILE || "acp";
+    this.patchPath = options.patchPath || process.env.DSH_ACP_PATCH || "";
+    this.isolateHome = options.isolateHome !== false;
+    this.extraEnv = options.env || {};
+    this.createdAt = new Date().toISOString();
+
+    this.isolatedHomeDir = null;
+    this.proc = null;
+    this.rl = null;
+    this.nextRpcId = 1;
+    this.pendingRpc = new Map();
+    this.stderrLines = [];
+
+    this.acpSessionId = null;
+    this.agentInfo = null;
+    this.agentCapabilities = null;
+    this.state = "starting"; // starting | idle | running | closed | error
+    this.exitInfo = null;
+
+    this.turns = [];
+    this.activeTurn = null;
+    this.activeTurnWaiters = new Set();
+  }
+
+  async start(initTimeoutMs = 30_000) {
+    if (!fs.existsSync(this.cwd) || !fs.statSync(this.cwd).isDirectory()) {
+      throw new Error(`Working directory does not exist or is not a directory: ${this.cwd}`);
+    }
+
+    const env = { ...process.env, ...this.extraEnv };
+    if (this.isolateHome) {
+      const sourceHome = resolveSourceDshHome();
+      this.isolatedHomeDir = provisionIsolatedDshHome(sourceHome);
+      env.DSH_HOME = this.isolatedHomeDir;
+    }
+
+    const args = ["--profile", this.profile];
+    if (this.patchPath) {
+      args.push("--patch", this.patchPath);
+    }
+    args.push(...parseExtraArgs(process.env.DSH_EXTRA_ARGS));
+
+    try {
+      this.proc = spawn(this.command, args, {
+        cwd: this.cwd,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      this.cleanupTempHome();
+      throw new Error(`Failed to spawn '${this.command}': ${err.message}`);
+    }
+
+    this.proc.stderr.setEncoding("utf8");
+    this.proc.stderr.on("data", (chunk) => {
+      for (const line of chunk.split(/\r?\n/)) {
+        if (!line) continue;
+        this.stderrLines.push(line);
+        if (this.stderrLines.length > MAX_STDERR_LINES) {
+          this.stderrLines.shift();
+        }
+      }
+    });
+
+    this.proc.on("error", (err) => {
+      this.state = "error";
+      this.exitInfo = { error: err.message };
+      this.rejectAllPending(new Error(`dsh process error: ${err.message}`));
+      this.finishActiveTurn("error", `dsh process error: ${err.message}`);
+    });
+
+    this.proc.on("close", (code, signal) => {
+      if (this.state !== "closed") {
+        this.state = code === 0 ? "closed" : "error";
+      }
+      this.exitInfo = { code, signal };
+      const tail = this.stderrLines.slice(-15).join("\n");
+      const reason = `dsh ACP process exited (code=${code}, signal=${signal})${tail ? `:\n${tail}` : ""}`;
+      this.rejectAllPending(new Error(reason));
+      if (this.activeTurn && this.activeTurn.status === "running") {
+        this.finishActiveTurn("error", reason);
+      }
+      this.cleanupTempHome();
+    });
+
+    this.rl = readline.createInterface({
+      input: this.proc.stdout,
+      crlfDelay: Infinity,
+    });
+
+    this.rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        this.stderrLines.push(`[non-json stdout] ${trimmed}`);
+        if (this.stderrLines.length > MAX_STDERR_LINES) {
+          this.stderrLines.shift();
+        }
+        return;
+      }
+      this.handleAcpMessage(msg);
+    });
+
+    try {
+      const initResult = await this.sendRequest(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientInfo: {
+            name: "antigravity-dsh-mcp",
+            version: "1.0.0",
+          },
+          clientCapabilities: {
+            fs: {
+              readTextFile: false,
+              writeTextFile: false,
+            },
+            terminal: false,
+          },
+        },
+        initTimeoutMs
+      );
+      this.agentInfo = initResult?.agentInfo || null;
+      this.agentCapabilities = initResult?.agentCapabilities || initResult?.capabilities || null;
+
+      const sessionResult = await this.sendRequest(
+        "session/new",
+        {
+          cwd: this.cwd,
+          mcpServers: [],
+        },
+        initTimeoutMs
+      );
+      if (!sessionResult?.sessionId) {
+        throw new Error(`ACP session/new did not return a sessionId: ${JSON.stringify(sessionResult)}`);
+      }
+      this.acpSessionId = sessionResult.sessionId;
+      this.state = "idle";
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
+  }
+
+  writeJson(obj) {
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
+      throw new Error("dsh ACP stdin is closed");
+    }
+    this.proc.stdin.write(JSON.stringify(obj) + "\n");
+  }
+
+  sendRequest(method, params, timeoutMs = 0) {
+    return new Promise((resolve, reject) => {
+      const id = this.nextRpcId++;
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.pendingRpc.delete(id);
+          reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      this.pendingRpc.set(id, { resolve, reject, timer, method });
+      try {
+        this.writeJson({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        this.pendingRpc.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  sendNotification(method, params) {
+    this.writeJson({ jsonrpc: "2.0", method, params });
+  }
+
+  rejectAllPending(err) {
+    for (const [, pending] of this.pendingRpc) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.pendingRpc.clear();
+  }
+
+  handleAcpMessage(msg) {
+    // 1. Response to our outgoing JSON-RPC request
+    if (msg.id !== undefined && msg.method === undefined) {
+      const pending = this.pendingRpc.get(msg.id);
+      if (!pending) return;
+      this.pendingRpc.delete(msg.id);
+      if (pending.timer) clearTimeout(pending.timer);
+      if (msg.error) {
+        const errMsg = msg.error.message || JSON.stringify(msg.error);
+        pending.reject(new Error(`ACP error (${pending.method}, code ${msg.error.code}): ${errMsg}`));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // 2. Notification from Agent (no id)
+    if (msg.method && msg.id === undefined) {
+      if (msg.method === "session/update") {
+        this.handleSessionUpdate(msg.params);
+      }
+      return;
+    }
+
+    // 3. Server-initiated request from Agent (has both id and method)
+    if (msg.method && msg.id !== undefined) {
+      this.handleAgentRequest(msg);
+    }
+  }
+
+  handleSessionUpdate(params) {
+    const turn = this.activeTurn;
+    if (!turn) return;
+    const update = params?.update || params || {};
+    const kind = String(update.sessionUpdate || update.type || "");
+    turn.lastEventAt = new Date().toISOString();
+
+    if (
+      kind === "agent_message_chunk" ||
+      kind === "agent_output" ||
+      kind === "message_chunk"
+    ) {
+      const text = extractTextFromContent(update.content ?? update.text ?? update.delta);
+      if (text) {
+        turn.output = truncateTail(turn.output + text, MAX_OUTPUT_CHARS);
+      }
+    } else if (kind === "agent_thought_chunk" || kind === "thought_chunk") {
+      const text = extractTextFromContent(update.content ?? update.text ?? update.delta);
+      if (text) {
+        turn.thoughts = truncateTail(turn.thoughts + text, MAX_THOUGHT_CHARS);
+      }
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      const toolEvent = {
+        event: kind,
+        toolCallId: update.toolCallId || update.id || null,
+        title: update.title || update.name || "",
+        kind: update.kind || "",
+        status: update.status || "",
+      };
+      const existingIdx = toolEvent.toolCallId
+        ? turn.toolEvents.findIndex((e) => e.toolCallId === toolEvent.toolCallId)
+        : -1;
+      if (existingIdx >= 0) {
+        turn.toolEvents[existingIdx] = {
+          ...turn.toolEvents[existingIdx],
+          ...Object.fromEntries(
+            Object.entries(toolEvent).filter(([, v]) => v !== "" && v !== null)
+          ),
+        };
+      } else {
+        turn.toolEvents.push(toolEvent);
+        if (turn.toolEvents.length > MAX_TOOL_EVENTS) {
+          turn.toolEvents.shift();
+        }
+      }
+    } else if (kind === "plan") {
+      turn.plan = update.entries || update.plan || update;
+    }
+  }
+
+  handleAgentRequest(msg) {
+    if (msg.method === "session/request_permission") {
+      const { outcome, decision, optionId } = selectPermissionOutcome(
+        msg.params,
+        this.permissionMode
+      );
+      if (this.activeTurn) {
+        this.activeTurn.permissionDecisions.push({
+          title: msg.params?.toolCall?.title || msg.params?.toolCall?.name || "permission",
+          kind: msg.params?.toolCall?.kind || "",
+          decision,
+          optionId,
+        });
+      }
+      try {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { outcome },
+        });
+      } catch {
+        // Ignore write failure on dying stream.
+      }
+      return;
+    }
+
+    // Explicitly reject unsupported client capabilities so the agent never stalls.
+    try {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32601,
+          message: `Client method not supported by dsh_mcp bridge: ${msg.method}`,
+        },
+      });
+    } catch {
+      // Ignore write failure on dying stream.
+    }
+  }
+
+  startPrompt(promptText) {
+    if (this.state === "closed" || this.state === "error") {
+      throw new Error(`Session ${this.id} is not active (state=${this.state})`);
+    }
+    if (this.activeTurn && this.activeTurn.status === "running") {
+      throw new Error(
+        `Session ${this.id} already has a running turn (${this.activeTurn.turnId}). Call dsh_wait, dsh_status, or dsh_cancel first.`
+      );
+    }
+
+    const turn = {
+      turnId: `turn_${this.turns.length + 1}`,
+      prompt: promptText,
+      status: "running", // running | completed | cancelled | error
+      startedAt: new Date().toISOString(),
+      startedMs: Date.now(),
+      finishedAt: null,
+      lastEventAt: new Date().toISOString(),
+      stopReason: null,
+      error: null,
+      output: "",
+      thoughts: "",
+      toolEvents: [],
+      permissionDecisions: [],
+      plan: null,
+    };
+
+    this.turns.push(turn);
+    this.activeTurn = turn;
+    this.state = "running";
+
+    this.sendRequest("session/prompt", {
+      sessionId: this.acpSessionId,
+      prompt: [{ type: "text", text: promptText }],
+    })
+      .then((result) => {
+        const stopReason = result?.stopReason || "end_turn";
+        const status = stopReason === "cancelled" ? "cancelled" : "completed";
+        this.finishActiveTurn(status, null, stopReason);
+      })
+      .catch((err) => {
+        this.finishActiveTurn("error", err.message);
+      });
+
+    return turn;
+  }
+
+  finishActiveTurn(status, errorMessage = null, stopReason = null) {
+    const turn = this.activeTurn;
+    if (!turn || turn.status !== "running") return;
+    turn.status = status;
+    turn.finishedAt = new Date().toISOString();
+    turn.stopReason = stopReason;
+    turn.error = errorMessage;
+    if (this.state === "running") {
+      this.state = "idle";
+    }
+    for (const resolve of this.activeTurnWaiters) {
+      resolve(turn);
+    }
+    this.activeTurnWaiters.clear();
+  }
+
+  async waitForTurn(waitSeconds = 60) {
+    const turn = this.activeTurn;
+    if (!turn) {
+      return null;
+    }
+    if (turn.status !== "running" || waitSeconds <= 0) {
+      return turn;
+    }
+    await new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.activeTurnWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, waitSeconds * 1000);
+      this.activeTurnWaiters.add(done);
+    });
+    return turn;
+  }
+
+  cancelActiveTurn() {
+    if (!this.activeTurn || this.activeTurn.status !== "running") {
+      return false;
+    }
+    try {
+      this.sendNotification("session/cancel", {
+        sessionId: this.acpSessionId,
+      });
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  async snapshot(includeGit = false) {
+    const turn = this.activeTurn;
+    const elapsedSeconds = turn
+      ? Number(
+          (
+            ((turn.finishedAt ? Date.parse(turn.finishedAt) : Date.now()) - turn.startedMs) /
+            1000
+          ).toFixed(1)
+        )
+      : 0;
+
+    const result = {
+      session_id: this.id,
+      acp_session_id: this.acpSessionId,
+      label: this.label || undefined,
+      cwd: this.cwd,
+      state: this.state,
+      permission_mode: this.permissionMode,
+      isolated_home: this.isolateHome,
+      turn_count: this.turns.length,
+      agent_info: this.agentInfo || undefined,
+      exit_info: this.exitInfo || undefined,
+      current_turn: turn
+        ? {
+            turn_id: turn.turnId,
+            status: turn.status,
+            stop_reason: turn.stopReason,
+            error: turn.error,
+            elapsed_seconds: elapsedSeconds,
+            last_event_at: turn.lastEventAt,
+            output: turn.output,
+            thoughts_tail: turn.thoughts ? truncateTail(turn.thoughts, 4000) : undefined,
+            tool_events: turn.toolEvents,
+            permission_decisions: turn.permissionDecisions,
+          }
+        : null,
+      stderr_tail: this.stderrLines.length ? this.stderrLines.slice(-25) : undefined,
+    };
+
+    if (includeGit && (!turn || turn.status !== "running")) {
+      result.git = await collectGitSummary(this.cwd);
+    }
+
+    return result;
+  }
+
+  cleanupTempHome() {
+    if (!this.isolatedHomeDir) return;
+    const dir = this.isolatedHomeDir;
+    this.isolatedHomeDir = null;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  async close() {
+    this.state = "closed";
+    if (this.activeTurn && this.activeTurn.status === "running") {
+      this.cancelActiveTurn();
+      this.finishActiveTurn("cancelled", "Session closed");
+    }
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+    if (this.proc && this.proc.exitCode === null && !this.proc.killed) {
+      try {
+        this.proc.stdin?.end();
+      } catch {
+        // Ignore.
+      }
+      this.proc.kill("SIGTERM");
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            this.proc?.kill("SIGKILL");
+          } catch {
+            // Ignore.
+          }
+          resolve();
+        }, 1500);
+        this.proc.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    this.cleanupTempHome();
+  }
+}
+
+export class AcpSessionManager {
+  constructor() {
+    this.sessions = new Map();
+  }
+
+  async createSession(options) {
+    const session = new AcpSession(options);
+    await session.start(options.initTimeoutMs || 30_000);
+    this.sessions.set(session.id, session);
+    return session;
+  }
+
+  getSession(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error(`Unknown dsh session_id: ${sessionId}`);
+    }
+    return session;
+  }
+
+  async listSnapshots() {
+    const out = [];
+    for (const session of this.sessions.values()) {
+      out.push(await session.snapshot(false));
+    }
+    return out;
+  }
+
+  async closeSession(sessionId) {
+    const session = this.getSession(sessionId);
+    await session.close();
+    this.sessions.delete(sessionId);
+    return { closed: true, session_id: sessionId };
+  }
+
+  async closeAll() {
+    const closing = [];
+    for (const session of this.sessions.values()) {
+      closing.push(session.close());
+    }
+    await Promise.allSettled(closing);
+    this.sessions.clear();
+  }
+}

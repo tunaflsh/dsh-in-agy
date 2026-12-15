@@ -1,0 +1,214 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pluginRoot = path.resolve(__dirname, "..");
+const mcpServerPath = path.join(pluginRoot, "server", "mcp-server.mjs");
+const mockAgentPath = path.join(__dirname, "mock-acp-agent.mjs");
+
+const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-mcp-test-"));
+const mockAgentBin = path.join(testRoot, "mock-dsh");
+fs.writeFileSync(
+  mockAgentBin,
+  `#!/bin/sh\nexec "${process.execPath}" "${mockAgentPath}" "$@"\n`,
+  { mode: 0o755 }
+);
+const fakeSourceHome = path.join(testRoot, "source-dsh-home");
+const fakeRepo = path.join(testRoot, "worktree-repo");
+
+try {
+  // 1. Prepare fake source DSH_HOME with config + forbidden live state.
+  fs.mkdirSync(path.join(fakeSourceHome, "profiles", "acp"), { recursive: true });
+  fs.mkdirSync(path.join(fakeSourceHome, "sessions"), { recursive: true });
+  fs.writeFileSync(path.join(fakeSourceHome, "settings.yaml"), "model: deepseek-chat\n");
+  fs.writeFileSync(path.join(fakeSourceHome, ".credentials.yaml"), "api_key: test-only\n");
+  fs.writeFileSync(
+    path.join(fakeSourceHome, "profiles", "acp", "config.yaml"),
+    "profile: acp\n"
+  );
+  fs.writeFileSync(path.join(fakeSourceHome, "sessions", "live.db"), "DO_NOT_COPY");
+  fs.writeFileSync(path.join(fakeSourceHome, "live.log"), "DO_NOT_COPY");
+
+  // 2. Prepare fake git worktree repo.
+  fs.mkdirSync(fakeRepo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: fakeRepo });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: fakeRepo });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: fakeRepo });
+  fs.writeFileSync(path.join(fakeRepo, "README.md"), "# Test Repo\n");
+  execFileSync("git", ["add", "README.md"], { cwd: fakeRepo });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: fakeRepo });
+
+  // 3. Spawn MCP server pointing DSH_COMMAND at our mock ACP agent.
+  const proc = spawn(process.execPath, [mcpServerPath], {
+    env: {
+      ...process.env,
+      DSH_COMMAND: mockAgentBin,
+      DSH_SOURCE_HOME: fakeSourceHome,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  const pending = new Map();
+  let nextId = 1;
+
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    const resolve = pending.get(msg.id);
+    if (resolve) {
+      pending.delete(msg.id);
+      resolve(msg);
+    }
+  });
+
+  function rpc(method, params) {
+    return new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  }
+
+  async function callTool(name, args = {}) {
+    const res = await rpc("tools/call", { name, arguments: args });
+    assert.ok(res.result, `Expected result for ${name}, got ${JSON.stringify(res)}`);
+    const parsed = JSON.parse(res.result.content[0].text);
+    return { isError: Boolean(res.result.isError), data: parsed };
+  }
+
+  // Test 1: MCP initialize & tools/list
+  const initRes = await rpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" },
+  });
+  assert.equal(initRes.result.protocolVersion, "2025-03-26");
+  assert.equal(initRes.result.serverInfo.name, "dsh_mcp");
+
+  const listRes = await rpc("tools/list", {});
+  const toolNames = listRes.result.tools.map((t) => t.name).sort();
+  assert.deepEqual(toolNames, [
+    "dsh_cancel",
+    "dsh_prompt",
+    "dsh_session_close",
+    "dsh_session_create",
+    "dsh_status",
+    "dsh_wait",
+  ]);
+
+  // Test 2: Create isolated auto_allow session & run write task
+  const created = await callTool("dsh_session_create", {
+    cwd: fakeRepo,
+    label: "worker-1",
+    permission_mode: "auto_allow",
+  });
+  assert.equal(created.isError, false);
+  const sid = created.data.session_id;
+  assert.equal(created.data.state, "idle");
+  assert.equal(created.data.isolated_home, true);
+
+  const turn1 = await callTool("dsh_prompt", {
+    session_id: sid,
+    prompt: "WRITE_FILE please",
+    wait_seconds: 10,
+  });
+  assert.equal(turn1.isError, false);
+  assert.equal(turn1.data.current_turn.status, "completed");
+  assert.match(turn1.data.current_turn.output, /Wrote output\.txt/);
+  assert.equal(turn1.data.git.is_git_repo, true);
+  assert.match(turn1.data.git.status_short, /\?\? output\.txt/);
+
+  // Verify isolated DSH_HOME contents & live home untouched
+  const dshHomeMatch = turn1.data.current_turn.output.match(/dsh_home=([^)]+)/);
+  assert.ok(dshHomeMatch, "Expected dsh_home path in mock output");
+  const isolatedDir = dshHomeMatch[1];
+  assert.notEqual(isolatedDir, fakeSourceHome);
+  assert.ok(fs.existsSync(path.join(isolatedDir, "settings.yaml")));
+  assert.ok(fs.existsSync(path.join(isolatedDir, ".credentials.yaml")));
+  assert.ok(fs.existsSync(path.join(isolatedDir, "profiles", "acp", "config.yaml")));
+  assert.equal(fs.existsSync(path.join(isolatedDir, "sessions", "live.db")), false);
+  assert.equal(fs.existsSync(path.join(isolatedDir, "live.log")), false);
+  assert.equal(fs.existsSync(path.join(fakeSourceHome, "session-marker.txt")), false);
+
+  // Test 3: Multi-turn follow-up retains session history
+  const turn2 = await callTool("dsh_prompt", {
+    session_id: sid,
+    prompt: "Follow-up after review",
+    wait_seconds: 10,
+  });
+  assert.equal(turn2.data.current_turn.status, "completed");
+  assert.match(turn2.data.current_turn.output, /History count=2; prev=WRITE_FILE please/);
+
+  // Test 4: Async start (wait_seconds=0) + dsh_status + dsh_wait
+  const asyncStart = await callTool("dsh_prompt", {
+    session_id: sid,
+    prompt: "SLOW_TASK run",
+    wait_seconds: 0,
+  });
+  assert.equal(asyncStart.data.current_turn.status, "running");
+
+  const statusWhileRunning = await callTool("dsh_status", { session_id: sid });
+  assert.equal(statusWhileRunning.data.state, "running");
+
+  const waited = await callTool("dsh_wait", { session_id: sid, wait_seconds: 5 });
+  assert.equal(waited.data.current_turn.status, "completed");
+  assert.match(waited.data.current_turn.output, /Completed slow task\./);
+
+  // Test 5: Cancellation via dsh_cancel
+  const cancelStart = await callTool("dsh_prompt", {
+    session_id: sid,
+    prompt: "CANCEL_ME",
+    wait_seconds: 0,
+  });
+  assert.equal(cancelStart.data.current_turn.status, "running");
+
+  const cancelRes = await callTool("dsh_cancel", { session_id: sid });
+  assert.equal(cancelRes.data.cancel_sent, true);
+
+  const afterCancel = await callTool("dsh_wait", { session_id: sid, wait_seconds: 5 });
+  assert.equal(afterCancel.data.current_turn.status, "cancelled");
+  assert.equal(afterCancel.data.current_turn.stop_reason, "cancelled");
+
+  // Test 6: Close session removes isolated temp DSH_HOME
+  const closed = await callTool("dsh_session_close", { session_id: sid });
+  assert.equal(closed.data.closed, true);
+  assert.equal(fs.existsSync(isolatedDir), false, "Isolated DSH_HOME should be cleaned up");
+
+  // Test 7: read_only permission mode allows reads and denies writes
+  const roSession = await callTool("dsh_session_create", {
+    cwd: fakeRepo,
+    label: "reviewer",
+    permission_mode: "read_only",
+  });
+  const roSid = roSession.data.session_id;
+
+  const roRead = await callTool("dsh_prompt", {
+    session_id: roSid,
+    prompt: "READ_FILE",
+    wait_seconds: 5,
+  });
+  assert.match(roRead.data.current_turn.output, /Read permission outcome: allow_once/);
+
+  const roWrite = await callTool("dsh_prompt", {
+    session_id: roSid,
+    prompt: "WRITE_FILE",
+    wait_seconds: 5,
+  });
+  assert.match(roWrite.data.current_turn.output, /Write permission denied\./);
+
+  await callTool("dsh_session_close", { session_id: roSid });
+
+  proc.stdin.end();
+  await new Promise((resolve) => proc.once("close", resolve));
+
+  console.log("ALL 7 INTEGRATION TESTS PASSED");
+} finally {
+  fs.rmSync(testRoot, { recursive: true, force: true });
+}
