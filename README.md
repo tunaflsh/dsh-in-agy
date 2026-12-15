@@ -1,6 +1,6 @@
 # dsh
 
-Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into any Antigravity chat, subagent, workflow, or `/swarm` session via a zero-dependency local MCP server and companion skill.
+Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into any Antigravity chat, subagent, workflow, `/swarm`, `/boost`, or `/teamwork` session via a zero-dependency local MCP server, companion CLI, and skill.
 
 ## What It Provides
 
@@ -12,7 +12,7 @@ Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into any 
   - `dsh_status` / `dsh-ctl status`: Non-blocking progress and stderr inspection for one or all active sessions.
   - `dsh_cancel` / `dsh-ctl cancel`: Sends ACP `session/cancel` to interrupt a running turn.
   - `dsh_session_close` / `dsh-ctl close`: Terminates the `dsh` subprocess and removes its temporary `DSH_HOME`.
-- **Skill (`dsh`):** Usage guide for driving persistent `dsh` ACP sessions from standalone chats, subagents, or parallel `/swarm` worktrees.
+- **Skill (`dsh`):** Usage guide for driving persistent `dsh` ACP sessions from standalone chats, subagents, `/swarm`, `/boost`, and `/teamwork` workflows.
 
 ## Environment Variables (Optional)
 
