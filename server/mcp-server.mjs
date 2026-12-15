@@ -17,25 +17,25 @@ const TOOLS = [
   {
     name: "dsh_session_create",
     description:
-      "Start a persistent DeepSeek Harness (dsh --profile acp) session pinned to a specific working directory (such as a /swarm worker's isolated Git worktree). Uses an isolated temporary DSH_HOME by default so concurrent workers never collide on live config or session state.",
+      "Start a persistent DeepSeek Harness (dsh --profile acp) session pinned to a target working directory or isolated Git worktree. Uses an isolated temporary DSH_HOME by default so concurrent sessions never collide on live config or session state.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: {
           type: "string",
           description:
-            "Absolute path to the working directory for this dsh session (pass the /swarm worker's worktree path).",
+            "Absolute path to the working directory or Git worktree for this dsh session.",
         },
         label: {
           type: "string",
-          description: "Optional human-readable label (e.g., swarm worker name).",
+          description: "Optional human-readable label (e.g., task or worker name).",
         },
         permission_mode: {
           type: "string",
           enum: ["auto_allow", "read_only", "deny"],
           default: "auto_allow",
           description:
-            "How to answer ACP session/request_permission prompts: auto_allow (default, for isolated worktree coding), read_only (allow inspection/search only), or deny.",
+            "How to answer ACP session/request_permission prompts: auto_allow (default, for coding and test runs), read_only (allow inspection/search only), or deny.",
         },
         patch_path: {
           type: "string",

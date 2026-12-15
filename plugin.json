@@ -1,11 +1,11 @@
 {
   "name": "dsh",
-  "displayName": "DeepSeek Harness (dsh) for Swarm",
-  "description": "Persistent ACP bridge and /swarm delegation skill for offloading implementation, review, and follow-up turns to DeepSeek Harness (dsh) in isolated Git worktrees.",
+  "displayName": "DeepSeek Harness (dsh)",
+  "description": "Persistent ACP bridge and delegation skill for running coding, review, and multi-turn follow-up tasks through DeepSeek Harness (dsh) from any Antigravity chat, subagent, or /swarm session.",
   "version": "1.0.0",
   "suggestedPrompts": [
-    "/swarm — spawn parallel workers using dsh-worker to implement features in isolated worktrees",
     "Delegate this refactor to a persistent dsh ACP session and verify the diff",
-    "Start a read-only dsh ACP session to review the current branch changes"
+    "Start a read-only dsh ACP session to review the current branch changes",
+    "/swarm — split this feature across isolated worktrees using the dsh skill"
   ]
 }

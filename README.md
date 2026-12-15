@@ -1,17 +1,17 @@
 # dsh
 
-Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into Antigravity and `/swarm` via a zero-dependency local MCP server plus a `/swarm` delegation skill.
+Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into any Antigravity chat, subagent, workflow, or `/swarm` session via a zero-dependency local MCP server and companion skill.
 
 ## What It Provides
 
 - **MCP Server (`dsh_mcp`):**
-  - `dsh_session_create`: Spawns a persistent `dsh --profile acp` subprocess bound to a specific `cwd` worktree with an isolated temporary `DSH_HOME` by default.
+  - `dsh_session_create`: Spawns a persistent `dsh --profile acp` subprocess bound to a target `cwd` with an isolated temporary `DSH_HOME` by default.
   - `dsh_prompt`: Sends an initial task or multi-turn follow-up prompt into an existing ACP session, waiting up to `wait_seconds` before returning either the completed turn or a live `running` snapshot.
   - `dsh_wait`: Waits up to `wait_seconds` for an in-flight turn to finish and returns output, tool calls, and a `git status --short` / `git diff --stat` summary.
   - `dsh_status`: Non-blocking progress and stderr inspection for one or all active sessions.
   - `dsh_cancel`: Sends ACP `session/cancel` to interrupt a running turn.
   - `dsh_session_close`: Terminates the `dsh` subprocess and removes its temporary `DSH_HOME`.
-- **Skill (`dsh-worker`):** Playbook for `/swarm` coordinators and workers delegating coding or review work to persistent `dsh` ACP sessions inside isolated `share` or `branch` worktrees.
+- **Skill (`dsh`):** Usage guide for driving persistent `dsh` ACP sessions from standalone chats, subagents, or parallel `/swarm` worktrees.
 
 ## Environment Variables (Optional)
 
