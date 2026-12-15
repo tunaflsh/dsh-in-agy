@@ -340,6 +340,7 @@ class AcpSession {
     this.isolateHome = options.isolateHome !== false;
     this.extraEnv = options.env || {};
     this.createdAt = new Date().toISOString();
+    this.lastActivityMs = Date.now();
 
     this.isolatedHomeDir = null;
     this.proc = null;
@@ -623,6 +624,7 @@ class AcpSession {
     if (!turn) return;
     const update = params?.update || params || {};
     const kind = String(update.sessionUpdate || update.type || "");
+    this.lastActivityMs = Date.now();
     turn.lastEventAt = new Date().toISOString();
 
     if (
@@ -752,6 +754,7 @@ class AcpSession {
     this.turns.push(turn);
     this.activeTurn = turn;
     this.state = "running";
+    this.lastActivityMs = Date.now();
 
     const promptBlocks = [{ type: "text", text: promptText }, ...imageBlocks];
 
@@ -778,6 +781,7 @@ class AcpSession {
     turn.finishedAt = new Date().toISOString();
     turn.stopReason = stopReason;
     turn.error = errorMessage;
+    this.lastActivityMs = Date.now();
     if (this.state === "running") {
       this.state = "idle";
     }
@@ -922,8 +926,44 @@ class AcpSession {
 }
 
 export class AcpSessionManager {
-  constructor() {
+  constructor(options = {}) {
     this.sessions = new Map();
+    const envReapMs = Number(process.env.DSH_REAP_INTERVAL_MS);
+    const envIdleMin = Number(process.env.DSH_SESSION_IDLE_TTL_MINUTES);
+    this.reapIntervalMs =
+      options.reapIntervalMs ??
+      (Number.isFinite(envReapMs) && envReapMs >= 0 ? envReapMs : 30_000);
+    this.idleTtlMs =
+      options.idleTtlMs ??
+      (Number.isFinite(envIdleMin) && envIdleMin >= 0
+        ? envIdleMin * 60_000
+        : 30 * 60_000);
+    this.reapTimer = null;
+    if (this.reapIntervalMs > 0) {
+      this.reapTimer = setInterval(() => {
+        this.reapOrphans().catch(() => {});
+      }, this.reapIntervalMs);
+      this.reapTimer.unref();
+    }
+  }
+
+  async reapOrphans() {
+    const now = Date.now();
+    for (const [sessionId, session] of Array.from(this.sessions.entries())) {
+      const cwdGone = !fs.existsSync(session.cwd);
+      const idleExpired =
+        this.idleTtlMs > 0 &&
+        session.state !== "running" &&
+        now - session.lastActivityMs >= this.idleTtlMs;
+      if (cwdGone || idleExpired) {
+        this.sessions.delete(sessionId);
+        try {
+          await session.close();
+        } catch {
+          // Best-effort cleanup of orphaned session.
+        }
+      }
+    }
   }
 
   async createSession(options) {
@@ -957,6 +997,10 @@ export class AcpSessionManager {
   }
 
   async closeAll() {
+    if (this.reapTimer) {
+      clearInterval(this.reapTimer);
+      this.reapTimer = null;
+    }
     const closing = [];
     for (const session of this.sessions.values()) {
       closing.push(session.close());

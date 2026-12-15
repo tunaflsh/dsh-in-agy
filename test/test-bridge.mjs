@@ -50,6 +50,7 @@ try {
       ...process.env,
       DSH_COMMAND: mockAgentBin,
       DSH_SOURCE_HOME: fakeSourceHome,
+      DSH_REAP_INTERVAL_MS: "150",
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -235,10 +236,44 @@ try {
 
   await callTool("dsh_session_close", { session_id: roSid });
 
+  // Test 8: Orphan reaper automatically closes sessions whose cwd worktree is deleted
+  const ephemeralWorktree = path.join(testRoot, "ephemeral-worktree");
+  fs.mkdirSync(ephemeralWorktree, { recursive: true });
+  const orphanSession = await callTool("dsh_session_create", {
+    cwd: ephemeralWorktree,
+    label: "killed-worker",
+  });
+  const orphanSid = orphanSession.data.session_id;
+  const orphanTurn = await callTool("dsh_prompt", {
+    session_id: orphanSid,
+    prompt: "WRITE_FILE",
+    wait_seconds: 5,
+  });
+  const orphanHomeMatch = orphanTurn.data.current_turn.output.match(/dsh_home=([^)]+)/);
+  assert.ok(orphanHomeMatch, "Expected orphan dsh_home path");
+  const orphanHomeDir = orphanHomeMatch[1];
+  assert.ok(fs.existsSync(orphanHomeDir));
+
+  // Simulate swarm(action="kill") deleting the worker's share/branch worktree.
+  fs.rmSync(ephemeralWorktree, { recursive: true, force: true });
+  await new Promise((r) => setTimeout(r, 450));
+
+  const remaining = await callTool("dsh_status", {});
+  assert.equal(
+    remaining.data.sessions.some((s) => s.session_id === orphanSid),
+    false,
+    "Orphaned session should be reaped after worktree deletion"
+  );
+  assert.equal(
+    fs.existsSync(orphanHomeDir),
+    false,
+    "Orphaned temp DSH_HOME should be cleaned up by reaper"
+  );
+
   proc.stdin.end();
   await new Promise((resolve) => proc.once("close", resolve));
 
-  console.log("ALL 7 INTEGRATION TESTS PASSED");
+  console.log("ALL 8 INTEGRATION TESTS PASSED");
 } finally {
   fs.rmSync(testRoot, { recursive: true, force: true });
 }

@@ -23,6 +23,8 @@ Configure these in `mcp_config.json` under `env` or in your desktop session envi
 - `DSH_DEFAULT_PROVIDER`: Default ACP provider ID. Defaults to `deepseek-official`.
 - `DSH_DEFAULT_MODEL`: Default ACP model ID. Defaults to `deepseek-flash`.
 - `DSH_DEFAULT_REASONING_EFFORT`: Default ACP reasoning effort (`off`, `low`, `high`, `max`). Defaults to `max`.
+- `DSH_REAP_INTERVAL_MS`: Orphan-reaper check interval in milliseconds. Defaults to `30000`; set `0` to disable. Reaps sessions whose `cwd` worktree was deleted.
+- `DSH_SESSION_IDLE_TTL_MINUTES`: Auto-close idle sessions after this many minutes of inactivity. Defaults to `30`; set `0` to disable.
 - `DSH_SOURCE_HOME`: Source directory whose config and credentials are staged into each session's isolated temporary `DSH_HOME`. Defaults to `$DSH_HOME`, then `~/.config/dsh`, then `~/.dsh`.
 - `DSH_EXTRA_ARGS`: Optional extra CLI arguments as a JSON array or whitespace-separated string.
 

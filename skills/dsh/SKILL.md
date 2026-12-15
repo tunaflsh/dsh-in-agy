@@ -36,7 +36,7 @@ When multiple agents or `/swarm` workers delegate to `dsh` at the same time:
 - **Isolate working copies:** Give each editing agent its own Git worktree (for example, `workspace: "share"` or `"branch"` in `/swarm`) and pass that worktree's path as `cwd`. Never point two editing `dsh` sessions at the same working tree.
 - **Keep `isolate_home: true`:** Each session stages config and credentials into a throwaway `/tmp` `DSH_HOME`, preventing parallel runs from clobbering `~/.config/dsh` or each other's session state.
 - **Use lightweight wrapper workers when orchestrating:** In `/swarm`, workers pinned to a fast Antigravity model can drive `dsh`, run local checks, and coordinate on the board while an independent verifier audits the diffs.
-- **Keep `session_id` alive until sign-off:** Hold the session open through verification so follow-up fixes reuse the existing `dsh` context instead of restarting from scratch.
+- **Keep `session_id` alive until sign-off, and close before killing a worker:** Hold the session open through verification so follow-up fixes reuse the existing `dsh` context instead of restarting from scratch. Because `dsh_mcp` runs as one shared server across the swarm, killing an Antigravity worker does not automatically kill its `dsh` subprocess. Before killing a worker, either have the worker call `dsh_session_close` or have the coordinator call `dsh_status` (matching by `label` or `cwd`) and `dsh_session_close` directly—especially if a turn is actively running or the worker used `workspace: "inherit"`. As a safety net, `dsh_mcp` automatically reaps orphaned sessions whose worktree `cwd` disappears (within 30s) or whose idle TTL expires (30 minutes by default).
 
 ## Troubleshooting
 
