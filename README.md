@@ -1,4 +1,4 @@
-# dsh
+# dsh-in-agy
 
 Antigravity plugin that bridges DeepSeek Harness (`dsh --profile acp`) into any Antigravity chat, subagent, workflow, `/swarm`, `/boost`, or `/teamwork` session via a zero-dependency local MCP server, companion CLI, and skill.
 
