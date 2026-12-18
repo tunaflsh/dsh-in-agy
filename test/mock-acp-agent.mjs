@@ -3,10 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
+if (process.argv.includes("--version")) {
+  process.stdout.write((process.env.MOCK_DSH_VERSION || "0.3.0-rc.3") + "\n");
+  process.exit(0);
+}
+
 const rl = readline.createInterface({
   input: process.stdin,
   crlfDelay: Infinity,
 });
+
+const CANONICAL_BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 const sessions = new Map();
 let nextReqId = 1000;
@@ -153,6 +161,28 @@ rl.on("line", async (line) => {
     sess.history.push(text);
 
     if (imageBlocks.length > 0) {
+      try {
+        for (const block of imageBlocks) {
+          if (!CANONICAL_BASE64.test(block.data)) {
+            throw new Error("image data must be canonical base64");
+          }
+          const decoded = Buffer.from(block.data, "base64");
+          if (decoded.toString("base64") !== block.data) {
+            throw new Error("image data must be canonical base64");
+          }
+        }
+      } catch (err) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32603,
+            message: `prompt was not queued: ${err?.message || String(err)}`,
+          },
+        });
+        return;
+      }
+      const sizes = imageBlocks.map((b) => Buffer.from(b.data, "base64").byteLength).join(",");
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -162,7 +192,7 @@ rl.on("line", async (line) => {
             sessionUpdate: "agent_message_chunk",
             content: {
               type: "text",
-              text: `Received ${imageBlocks.length} image(s): ${imageBlocks.map((b) => b.mimeType).join(",")}`,
+              text: `Received ${imageBlocks.length} image(s): ${imageBlocks.map((b) => b.mimeType).join(",")} (bytes=${sizes})`,
             },
           },
         },
@@ -291,6 +321,51 @@ rl.on("line", async (line) => {
         });
       }
 
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn" },
+      });
+      return;
+    }
+
+    if (text.includes("READ_TOOL_030")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_read_030",
+            title: "read_file",
+            kind: "other",
+            status: "in_progress",
+          },
+        },
+      });
+      const perm = await sendClientRequest("session/request_permission", {
+        sessionId: sid,
+        toolCall: { toolCallId: "tc_read_030" },
+        options: [
+          { optionId: "allow-once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject-once", kind: "reject_once", name: "Reject" },
+        ],
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `DSH 0.3.0 read permission outcome: ${perm?.outcome?.optionId}`,
+            },
+          },
+        },
+      });
       send({
         jsonrpc: "2.0",
         id: msg.id,

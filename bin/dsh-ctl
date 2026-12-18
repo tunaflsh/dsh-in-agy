@@ -72,7 +72,7 @@ async function main() {
         provider: flags.provider,
         model: flags.model,
         reasoning_effort: flags.effort,
-        patch_path: flags.patch,
+        patch_path: flags.patch ? path.resolve(flags.patch) : undefined,
         isolate_home: !flags["no-isolate"],
       };
       result = await callDaemon("dsh_session_create", args);
@@ -91,7 +91,7 @@ async function main() {
       result = await callDaemon("dsh_prompt", {
         session_id: sessionId,
         prompt: promptText,
-        images: flags.image || [],
+        images: (flags.image || []).map((imgPath) => path.resolve(imgPath)),
         wait_seconds: waitSeconds,
       });
       break;

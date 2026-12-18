@@ -2,7 +2,7 @@
   "name": "dsh",
   "displayName": "DeepSeek Harness (dsh)",
   "description": "Persistent ACP bridge (dsh_mcp + dsh-ctl) and delegation skill for running coding, vision, review, and multi-turn tasks through DeepSeek Harness (dsh) from any Antigravity chat, subagent, /swarm, /boost, or /teamwork session.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "suggestedPrompts": [
     "Delegate this refactor to a persistent dsh ACP session and verify the diff",
     "Start a read-only dsh ACP session to review the current branch changes",

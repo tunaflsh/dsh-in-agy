@@ -12,6 +12,27 @@ const MAX_STDERR_LINES = 200;
 const MAX_TOOL_EVENTS = 100;
 const MAX_OUTPUT_CHARS = 120_000;
 const MAX_THOUGHT_CHARS = 40_000;
+// Upstream @deepseek-ai/dsh-acp 0.3.0+ validates inline base64 with a backtracking
+// regex that overflows V8's Irregexp stack above ~3,355,435 raw bytes (~3.2 MiB).
+// Keep raw inline image payloads safely under 3 MB for affected DSH versions.
+const DEFAULT_MAX_IMAGE_BYTES = 3_000_000;
+const DSH_VERSION_TIMEOUT_MS = 5_000;
+const DSH_VERSION_CACHE_TTL_MS = 60_000;
+const INLINE_IMAGE_REGEX_BUG_MIN = { major: 0, minor: 3, patch: 0, prerelease: ["0"] };
+// Update once an upstream DSH release fixes CANONICAL_BASE64.test() in @deepseek-ai/dsh-acp.
+const INLINE_IMAGE_REGEX_BUG_FIXED = null;
+const dshVersionCache = new Map();
+const IMAGE_COMPRESS_TIMEOUT_MS = 30_000;
+const IMAGE_COMPRESS_MAX_OUTPUT_BYTES = 50 * 1024 * 1024;
+const IMAGE_COMPRESS_LADDER = [
+  { maxDim: null, quality: 90, ffmpegQ: 3 },
+  { maxDim: 2560, quality: 85, ffmpegQ: 5 },
+  { maxDim: 2048, quality: 80, ffmpegQ: 7 },
+  { maxDim: 1600, quality: 75, ffmpegQ: 9 },
+  { maxDim: 1280, quality: 70, ffmpegQ: 12 },
+  { maxDim: 1024, quality: 65, ffmpegQ: 15 },
+  { maxDim: 800, quality: 55, ffmpegQ: 19 },
+];
 
 const SKIP_STAGING_DIRS = new Set([
   "sessions",
@@ -53,8 +74,370 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function loadImageContentBlocks(imagePaths) {
+export function parseDshVersion(raw) {
+  if (typeof raw !== "string") return null;
+  const match = raw.match(/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!match) return null;
+  return {
+    raw: match[0],
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split(".") : [],
+  };
+}
+
+export function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  const aPre = a.prerelease || [];
+  const bPre = b.prerelease || [];
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+export function resolveDshVersionPolicy(versionInput, options = {}) {
+  const parsed =
+    typeof versionInput === "string"
+      ? parseDshVersion(versionInput)
+      : versionInput || null;
+
+  let inlineImageRegexBug = true;
+  if (parsed) {
+    const atOrAfterMin = compareSemver(parsed, INLINE_IMAGE_REGEX_BUG_MIN) >= 0;
+    const beforeFix =
+      !INLINE_IMAGE_REGEX_BUG_FIXED ||
+      compareSemver(parsed, INLINE_IMAGE_REGEX_BUG_FIXED) < 0;
+    inlineImageRegexBug = atOrAfterMin && beforeFix;
+  }
+
+  const envRaw =
+    options.maxImageBytes !== undefined
+      ? options.maxImageBytes
+      : process.env.DSH_MAX_IMAGE_BYTES;
+  let maxInlineImageBytes;
+  if (envRaw !== undefined && envRaw !== "") {
+    const parsedLimit = Number(envRaw);
+    maxInlineImageBytes =
+      Number.isFinite(parsedLimit) && parsedLimit >= 0
+        ? Math.floor(parsedLimit)
+        : inlineImageRegexBug
+          ? DEFAULT_MAX_IMAGE_BYTES
+          : 0;
+  } else {
+    maxInlineImageBytes = inlineImageRegexBug ? DEFAULT_MAX_IMAGE_BYTES : 0;
+  }
+
+  return {
+    version: parsed ? parsed.raw : null,
+    parsed,
+    inlineImageRegexBug,
+    maxInlineImageBytes,
+  };
+}
+
+function resolveExecutableFingerprint(command, envPath) {
+  let candidate = null;
+  if (command.includes(path.sep)) {
+    candidate = path.resolve(command);
+  } else if (envPath) {
+    for (const dir of envPath.split(path.delimiter)) {
+      if (!dir) continue;
+      const full = path.join(dir, command);
+      try {
+        if (fs.statSync(full).isFile()) {
+          candidate = full;
+          break;
+        }
+      } catch {
+        // Continue searching PATH.
+      }
+    }
+  }
+  if (!candidate) return null;
+  try {
+    const real = fs.realpathSync(candidate);
+    const stat = fs.statSync(real);
+    return `${real}:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function detectDshVersion(command, env = process.env, options = {}) {
+  const bypassCache = Boolean(options.bypassCache);
+  const fingerprint = resolveExecutableFingerprint(command, env?.PATH);
+  const cacheKey = fingerprint
+    ? `${command}\0${fingerprint}\0${env?.MOCK_DSH_VERSION || ""}`
+    : null;
+  if (!bypassCache && cacheKey) {
+    const cached = dshVersionCache.get(cacheKey);
+    if (cached && Date.now() - cached.checkedAt < DSH_VERSION_CACHE_TTL_MS) {
+      return cached.parsed;
+    }
+  }
+  try {
+    const { stdout, stderr } = await execFileAsync(command, ["--version"], {
+      env,
+      timeout: DSH_VERSION_TIMEOUT_MS,
+      maxBuffer: 64 * 1024,
+    });
+    const parsed = parseDshVersion(stdout) || parseDshVersion(stderr);
+    if (cacheKey) {
+      dshVersionCache.set(cacheKey, { parsed, checkedAt: Date.now() });
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function resolveMaxImageBytes(override, dshVersion) {
+  if (override !== undefined) {
+    return Number.isFinite(override) && override >= 0 ? Math.floor(override) : DEFAULT_MAX_IMAGE_BYTES;
+  }
+  return resolveDshVersionPolicy(dshVersion).maxInlineImageBytes;
+}
+
+function hasValidImageMagic(buf, mimeType) {
+  if (!Buffer.isBuffer(buf) || buf.byteLength < 12) return false;
+  if (mimeType === "image/webp") {
+    return (
+      buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buf.subarray(8, 12).toString("ascii") === "WEBP"
+    );
+  }
+  if (mimeType === "image/jpeg") {
+    return buf[0] === 0xff && buf[1] === 0xd8;
+  }
+  return true;
+}
+
+function runBinaryWithStdin(cmd, args, inputBuf, timeoutMs = IMAGE_COMPRESS_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
+      finish(err);
+      return;
+    }
+
+    const stdoutChunks = [];
+    let stdoutBytes = 0;
+    const stderrChunks = [];
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore.
+      }
+      finish(new Error(`${cmd} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > IMAGE_COMPRESS_MAX_OUTPUT_BYTES) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore.
+        }
+        finish(new Error(`${cmd} output exceeded ${IMAGE_COMPRESS_MAX_OUTPUT_BYTES} bytes`));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on("data", (chunk) => {
+      if (stderrChunks.length < 32) stderrChunks.push(chunk);
+    });
+
+    child.on("error", (err) => finish(err));
+
+    child.on("close", (code, signal) => {
+      if (code === 0) {
+        finish(null, Buffer.concat(stdoutChunks, stdoutBytes));
+      } else {
+        const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+        const err = new Error(
+          `${cmd} exited with code=${code}, signal=${signal}${stderrText ? `: ${stderrText}` : ""}`
+        );
+        err.exitCode = code;
+        finish(err);
+      }
+    });
+
+    child.stdin.on("error", () => {
+      // Ignore EPIPE when the child exits before consuming all stdin.
+    });
+    if (inputBuf) {
+      child.stdin.end(inputBuf);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+async function compressWithImageMagick(cmd, format, mimeType, rawBytes, step) {
+  const args = ["-[0]", "-auto-orient", "-strip", "-colorspace", "sRGB", "-depth", "8"];
+  if (format === "jpeg") {
+    args.push("-background", "white", "-alpha", "remove", "-alpha", "off");
+  }
+  if (step.maxDim) {
+    args.push("-resize", `${step.maxDim}x${step.maxDim}>`);
+  }
+  args.push("-quality", String(step.quality), `${format}:-`);
+  const out = await runBinaryWithStdin(cmd, args, rawBytes);
+  if (!hasValidImageMagic(out, mimeType)) {
+    throw new Error(`${cmd} produced invalid ${mimeType} output`);
+  }
+  return out;
+}
+
+async function compressWithFfmpeg(rawBytes, step) {
+  const args = ["-v", "error", "-i", "pipe:0", "-frames:v", "1"];
+  if (step.maxDim) {
+    args.push(
+      "-vf",
+      `scale='min(${step.maxDim},iw)':'min(${step.maxDim},ih)':force_original_aspect_ratio=decrease`
+    );
+  }
+  args.push("-f", "mjpeg", "-q:v", String(step.ffmpegQ), "pipe:1");
+  const out = await runBinaryWithStdin("ffmpeg", args, rawBytes);
+  if (!hasValidImageMagic(out, "image/jpeg")) {
+    throw new Error("ffmpeg produced invalid image/jpeg output");
+  }
+  return out;
+}
+
+async function compressWithSips(absPath, step) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-img-"));
+  const outPath = path.join(tempDir, "out.jpg");
+  try {
+    const args = ["-s", "format", "jpeg", "-s", "formatOptions", String(step.quality)];
+    if (step.maxDim) {
+      args.push("-Z", String(step.maxDim));
+    }
+    args.push(absPath, "--out", outPath);
+    await execFileAsync("sips", args, { timeout: IMAGE_COMPRESS_TIMEOUT_MS });
+    const out = fs.readFileSync(outPath);
+    if (!hasValidImageMagic(out, "image/jpeg")) {
+      throw new Error("sips produced invalid image/jpeg output");
+    }
+    return out;
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+}
+
+async function compressImageToLimit(absPath, rawBytes, maxBytes) {
+  const backends = [
+    {
+      cmd: "magick",
+      mimeType: "image/webp",
+      encode: (step) => compressWithImageMagick("magick", "webp", "image/webp", rawBytes, step),
+    },
+    {
+      cmd: "magick",
+      mimeType: "image/jpeg",
+      encode: (step) => compressWithImageMagick("magick", "jpeg", "image/jpeg", rawBytes, step),
+    },
+    {
+      cmd: "convert",
+      mimeType: "image/webp",
+      encode: (step) => compressWithImageMagick("convert", "webp", "image/webp", rawBytes, step),
+    },
+    {
+      cmd: "convert",
+      mimeType: "image/jpeg",
+      encode: (step) => compressWithImageMagick("convert", "jpeg", "image/jpeg", rawBytes, step),
+    },
+    {
+      cmd: "ffmpeg",
+      mimeType: "image/jpeg",
+      encode: (step) => compressWithFfmpeg(rawBytes, step),
+    },
+    {
+      cmd: "sips",
+      mimeType: "image/jpeg",
+      encode: (step) => compressWithSips(absPath, step),
+    },
+  ];
+
+  const missingCmds = new Set();
+  let anyToolRan = false;
+  let smallestBytes = null;
+  let lastError = null;
+
+  for (const backend of backends) {
+    if (missingCmds.has(backend.cmd)) continue;
+    for (const step of IMAGE_COMPRESS_LADDER) {
+      try {
+        const out = await backend.encode(step);
+        anyToolRan = true;
+        if (smallestBytes === null || out.byteLength < smallestBytes) {
+          smallestBytes = out.byteLength;
+        }
+        if (out.byteLength <= maxBytes) {
+          return { data: out, mimeType: backend.mimeType };
+        }
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          missingCmds.add(backend.cmd);
+        } else {
+          lastError = err;
+        }
+        break;
+      }
+    }
+  }
+
+  if (!anyToolRan) {
+    throw new Error(
+      `Image ${absPath} is ${rawBytes.byteLength} bytes, which exceeds the safe ACP inline-image limit (${maxBytes} bytes; upstream dsh-acp overflows V8's regex stack above ~3.2 MiB). Automatic compression could not run because no supported image tool (magick, convert, ffmpeg, sips) was found${lastError ? ` (last error: ${lastError.message})` : ""}. Resize or re-encode the image under ${maxBytes} bytes and retry.`
+    );
+  }
+
+  throw new Error(
+    `Image ${absPath} is ${rawBytes.byteLength} bytes and could not be compressed under the safe ACP inline-image limit (${maxBytes} bytes; smallest output was ${smallestBytes} bytes). Resize or re-encode the image manually and retry.`
+  );
+}
+
+export async function loadImageContentBlocks(imagePaths, options = {}) {
   if (!Array.isArray(imagePaths) || imagePaths.length === 0) return [];
+  const maxImageBytes = resolveMaxImageBytes(options.maxImageBytes, options.dshVersion);
   const blocks = [];
   for (const rawPath of imagePaths) {
     const absPath = path.resolve(String(rawPath));
@@ -62,14 +445,19 @@ function loadImageContentBlocks(imagePaths) {
       throw new Error(`Image file does not exist: ${absPath}`);
     }
     const ext = path.extname(absPath).toLowerCase();
-    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    let mimeType = IMAGE_MIME_BY_EXT[ext];
     if (!mimeType) {
       throw new Error(
         `Unsupported image format '${ext}' for ${absPath}. Supported: ${Object.keys(IMAGE_MIME_BY_EXT).join(", ")}`
       );
     }
-    const data = fs.readFileSync(absPath).toString("base64");
-    blocks.push({ type: "image", mimeType, data });
+    let rawBytes = fs.readFileSync(absPath);
+    if (maxImageBytes > 0 && rawBytes.byteLength > maxImageBytes) {
+      const compressed = await compressImageToLimit(absPath, rawBytes, maxImageBytes);
+      rawBytes = compressed.data;
+      mimeType = compressed.mimeType;
+    }
+    blocks.push({ type: "image", mimeType, data: rawBytes.toString("base64") });
   }
   return blocks;
 }
@@ -250,7 +638,7 @@ function isReadOnlyToolRequest(params) {
   ) {
     return false;
   }
-  return /^(read|list|search|grep|find|glob|inspect|view|get)\b/.test(title);
+  return /^(read|list|search|grep|find|glob|inspect|view|get)(?:\b|_|-)/.test(title);
 }
 
 function selectPermissionOutcome(params, mode) {
@@ -352,6 +740,8 @@ class AcpSession {
     this.acpSessionId = null;
     this.agentInfo = null;
     this.agentCapabilities = null;
+    this.dshVersionInfo = null;
+    this.dshPolicy = resolveDshVersionPolicy(null);
     this.configOptions = [];
     this.state = "starting"; // starting | idle | running | closed | error
     this.exitInfo = null;
@@ -359,6 +749,7 @@ class AcpSession {
     this.turns = [];
     this.activeTurn = null;
     this.activeTurnWaiters = new Set();
+    this.startingPrompt = false;
   }
 
   async start(initTimeoutMs = 30_000) {
@@ -372,6 +763,10 @@ class AcpSession {
       this.isolatedHomeDir = provisionIsolatedDshHome(sourceHome);
       env.DSH_HOME = this.isolatedHomeDir;
     }
+
+    const versionProbe = detectDshVersion(this.command, env, {
+      bypassCache: Object.keys(this.extraEnv).length > 0,
+    });
 
     const args = ["--profile", this.profile];
     if (this.patchPath) {
@@ -450,7 +845,7 @@ class AcpSession {
           protocolVersion: 1,
           clientInfo: {
             name: "antigravity-dsh-mcp",
-            version: "1.0.0",
+            version: "1.0.1",
           },
           clientCapabilities: {
             fs: {
@@ -464,6 +859,10 @@ class AcpSession {
       );
       this.agentInfo = initResult?.agentInfo || null;
       this.agentCapabilities = initResult?.agentCapabilities || initResult?.capabilities || null;
+      const probedVersion = await versionProbe;
+      // Do not fall back to agentInfo.version because dsh-acp hardcodes "0.0.1".
+      this.dshVersionInfo = probedVersion;
+      this.dshPolicy = resolveDshVersionPolicy(this.dshVersionInfo);
 
       const sessionResult = await this.sendRequest(
         "session/new",
@@ -674,14 +1073,36 @@ class AcpSession {
 
   handleAgentRequest(msg) {
     if (msg.method === "session/request_permission") {
+      const rawToolCall = msg.params?.toolCall || {};
+      const recordedToolCall =
+        !rawToolCall.title &&
+        !rawToolCall.name &&
+        rawToolCall.toolCallId &&
+        this.activeTurn
+          ? this.activeTurn.toolEvents.find((e) => e.toolCallId === rawToolCall.toolCallId)
+          : null;
+      const effectiveParams = recordedToolCall
+        ? {
+            ...msg.params,
+            toolCall: {
+              ...rawToolCall,
+              title: recordedToolCall.title || "",
+              kind: rawToolCall.kind || recordedToolCall.kind || "",
+            },
+          }
+        : msg.params;
       const { outcome, decision, optionId } = selectPermissionOutcome(
-        msg.params,
+        effectiveParams,
         this.permissionMode
       );
       if (this.activeTurn) {
         this.activeTurn.permissionDecisions.push({
-          title: msg.params?.toolCall?.title || msg.params?.toolCall?.name || "permission",
-          kind: msg.params?.toolCall?.kind || "",
+          title:
+            effectiveParams?.toolCall?.title ||
+            effectiveParams?.toolCall?.name ||
+            rawToolCall.toolCallId ||
+            "permission",
+          kind: effectiveParams?.toolCall?.kind || "",
           decision,
           optionId,
         });
@@ -713,19 +1134,19 @@ class AcpSession {
     }
   }
 
-  startPrompt(promptText, imagePaths = []) {
+  async startPrompt(promptText, imagePaths = []) {
     if (this.state === "closed" || this.state === "error") {
       throw new Error(`Session ${this.id} is not active (state=${this.state})`);
     }
-    if (this.activeTurn && this.activeTurn.status === "running") {
+    if (this.startingPrompt || (this.activeTurn && this.activeTurn.status === "running")) {
+      const turnLabel = this.activeTurn?.turnId ? ` (${this.activeTurn.turnId})` : "";
       throw new Error(
-        `Session ${this.id} already has a running turn (${this.activeTurn.turnId}). Call dsh_wait, dsh_status, or dsh_cancel first.`
+        `Session ${this.id} already has a running turn${turnLabel}. Call dsh_wait, dsh_status, or dsh_cancel first.`
       );
     }
-
-    const imageBlocks = loadImageContentBlocks(imagePaths);
     if (
-      imageBlocks.length > 0 &&
+      Array.isArray(imagePaths) &&
+      imagePaths.length > 0 &&
       this.agentCapabilities?.promptCapabilities?.image === false
     ) {
       throw new Error(
@@ -733,45 +1154,58 @@ class AcpSession {
       );
     }
 
-    const turn = {
-      turnId: `turn_${this.turns.length + 1}`,
-      prompt: promptText,
-      imageCount: imageBlocks.length,
-      status: "running", // running | completed | cancelled | error
-      startedAt: new Date().toISOString(),
-      startedMs: Date.now(),
-      finishedAt: null,
-      lastEventAt: new Date().toISOString(),
-      stopReason: null,
-      error: null,
-      output: "",
-      thoughts: "",
-      toolEvents: [],
-      permissionDecisions: [],
-      plan: null,
-    };
-
-    this.turns.push(turn);
-    this.activeTurn = turn;
-    this.state = "running";
-    this.lastActivityMs = Date.now();
-
-    const promptBlocks = [{ type: "text", text: promptText }, ...imageBlocks];
-
-    this.sendRequest("session/prompt", {
-      sessionId: this.acpSessionId,
-      prompt: promptBlocks,
-    })
-      .then((result) => {
-        const stopReason = result?.stopReason || "end_turn";
-        const status = stopReason === "cancelled" ? "cancelled" : "completed";
-        this.finishActiveTurn(status, null, stopReason);
-      })
-      .catch((err) => {
-        this.finishActiveTurn("error", err.message);
+    this.startingPrompt = true;
+    let imageBlocks;
+    try {
+      imageBlocks = await loadImageContentBlocks(imagePaths, {
+        dshVersion: this.dshVersionInfo,
       });
+      if (this.state === "closed" || this.state === "error") {
+        throw new Error(`Session ${this.id} is not active (state=${this.state})`);
+      }
 
-    return turn;
+      const turn = {
+        turnId: `turn_${this.turns.length + 1}`,
+        prompt: promptText,
+        imageCount: imageBlocks.length,
+        status: "running", // running | completed | cancelled | error
+        startedAt: new Date().toISOString(),
+        startedMs: Date.now(),
+        finishedAt: null,
+        lastEventAt: new Date().toISOString(),
+        stopReason: null,
+        error: null,
+        output: "",
+        thoughts: "",
+        toolEvents: [],
+        permissionDecisions: [],
+        plan: null,
+      };
+
+      this.turns.push(turn);
+      this.activeTurn = turn;
+      this.state = "running";
+      this.lastActivityMs = Date.now();
+
+      const promptBlocks = [{ type: "text", text: promptText }, ...imageBlocks];
+
+      this.sendRequest("session/prompt", {
+        sessionId: this.acpSessionId,
+        prompt: promptBlocks,
+      })
+        .then((result) => {
+          const stopReason = result?.stopReason || "end_turn";
+          const status = stopReason === "cancelled" ? "cancelled" : "completed";
+          this.finishActiveTurn(status, null, stopReason);
+        })
+        .catch((err) => {
+          this.finishActiveTurn("error", err.message);
+        });
+
+      return turn;
+    } finally {
+      this.startingPrompt = false;
+    }
   }
 
   finishActiveTurn(status, errorMessage = null, stopReason = null) {
@@ -851,6 +1285,8 @@ class AcpSession {
       reasoning_effort: effortOption ? effortOption.currentValue : undefined,
       image_prompts_supported:
         this.agentCapabilities?.promptCapabilities?.image ?? undefined,
+      dsh_version: this.dshPolicy.version || undefined,
+      max_inline_image_bytes: this.dshPolicy.maxInlineImageBytes || undefined,
       turn_count: this.turns.length,
       agent_info: this.agentInfo || undefined,
       exit_info: this.exitInfo || undefined,

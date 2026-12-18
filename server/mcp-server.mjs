@@ -4,7 +4,7 @@ import { callDaemon } from "./socket-client.mjs";
 
 const SERVER_INFO = {
   name: "dsh_mcp",
-  version: "1.0.0",
+  version: "1.0.1",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([

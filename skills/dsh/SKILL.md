@@ -22,7 +22,7 @@ Drive persistent `dsh --profile acp` sessions in any repository or isolated Git 
    - **CLI:** `dsh-ctl create --cwd <path> --label <name> --permission auto_allow`
 3. **Send a concrete, self-contained prompt:**
    - State file scope, constraints, acceptance criteria, and any verification commands `dsh` should run.
-   - For vision tasks such as UI screenshots, diagrams, or visual diffs, pass local image paths via `images` in `dsh_prompt` or `--image <path>` in `dsh-ctl prompt`.
+   - For vision tasks such as UI screenshots, diagrams, or visual diffs, pass local image paths via `images` in `dsh_prompt` or `--image <path>` in `dsh-ctl prompt`. Sessions detect `dsh --version` automatically and re-encode images over 3 MB on DSH `0.3.0+` below upstream `dsh-acp`'s base64 regex stack limit when `magick`, `convert`, `ffmpeg`, or `sips` is available.
    - **MCP:** `dsh_prompt({ session_id, prompt, wait_seconds: 90 })`
    - **CLI:** `dsh-ctl prompt <session_id> "<prompt>" --wait 90`, or pass `-` to read multi-line prompts from stdin.
 4. **Handle long turns without timing out:**

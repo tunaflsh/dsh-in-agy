@@ -29,6 +29,7 @@ Configure these in `mcp_config.json` under `env` or in your desktop session envi
 - `DSH_SOCKET_PATH`: Override the Unix-socket path for the shared daemon. Defaults to `${XDG_RUNTIME_DIR:-/tmp}/dsh-mcp-<uid>.sock`.
 - `DSH_SOURCE_HOME`: Source directory whose config and credentials are staged into each session's isolated temporary `DSH_HOME`. Defaults to `$DSH_HOME`, then `~/.config/dsh`, then `~/.dsh`.
 - `DSH_EXTRA_ARGS`: Optional extra CLI arguments as a JSON array or whitespace-separated string.
+- `DSH_MAX_IMAGE_BYTES`: Override the maximum raw byte size for inline ACP image attachments before automatic WebP/JPEG compression via `magick`, `convert`, `ffmpeg`, or `sips`. By default, `dsh-in-agy` probes `dsh --version` and enforces `3000000` bytes on DSH `0.3.0+` or unknown versions to stay safely below upstream `dsh-acp`'s ~3.2 MiB base64 regex stack limit, while leaving pre-`0.3.0` versions uncapped. Set `0` to disable automatic compression.
 
 ## Prerequisites
 

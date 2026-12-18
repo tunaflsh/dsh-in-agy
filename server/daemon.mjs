@@ -51,7 +51,7 @@ export async function dispatchTool(manager, name, args = {}) {
       }
       const session = manager.getSession(args.session_id);
       const waitSeconds = clampWait(args.wait_seconds, 45, 0, 240);
-      session.startPrompt(String(args.prompt), args.images || []);
+      await session.startPrompt(String(args.prompt), args.images || []);
       await session.waitForTurn(waitSeconds);
       return session.snapshot(true);
     }

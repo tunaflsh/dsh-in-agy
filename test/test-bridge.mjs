@@ -1,11 +1,60 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+import {
+  compareSemver,
+  loadImageContentBlocks,
+  parseDshVersion,
+  resolveDshVersionPolicy,
+} from "../server/acp-client.mjs";
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, "ascii");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
+}
+
+function createNoisyPng(width, height) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // 8-bit depth
+  ihdr[9] = 2; // RGB
+  const rowBytes = 1 + width * 3;
+  const raw = Buffer.allocUnsafe(rowBytes * height);
+  crypto.randomFillSync(raw);
+  for (let y = 0; y < height; y++) {
+    raw[y * rowBytes] = 0; // filter type None
+  }
+  const idat = zlib.deflateSync(raw, { level: 1 });
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -124,6 +173,8 @@ try {
   });
   assert.equal(created.data.reasoning_effort, "max");
   assert.equal(created.data.image_prompts_supported, true);
+  assert.equal(created.data.dsh_version, "0.3.0-rc.3");
+  assert.equal(created.data.max_inline_image_bytes, 3_000_000);
 
   const turn1 = await callTool("dsh_prompt", {
     session_id: sid,
@@ -231,6 +282,16 @@ try {
   });
   assert.match(roRead.data.current_turn.output, /Read permission outcome: allow_once/);
 
+  const roRead030 = await callTool("dsh_prompt", {
+    session_id: roSid,
+    prompt: "READ_TOOL_030",
+    wait_seconds: 5,
+  });
+  assert.match(
+    roRead030.data.current_turn.output,
+    /DSH 0\.3\.0 read permission outcome: allow-once/
+  );
+
   const roWrite = await callTool("dsh_prompt", {
     session_id: roSid,
     prompt: "WRITE_FILE",
@@ -302,6 +363,90 @@ try {
   );
   assert.equal(cliPrompted.current_turn.status, "completed");
 
+  // Test 10: Oversized PNG (>3.4 MB) passed via relative --image path to dsh-ctl
+  // is automatically compressed below the upstream dsh-acp regex stack limit (~3.2 MiB).
+  const imgSubdir = path.join(testRoot, "cli-images");
+  fs.mkdirSync(imgSubdir, { recursive: true });
+  const hugePng = path.join(imgSubdir, "huge [1].png");
+  fs.writeFileSync(hugePng, createNoisyPng(1200, 1000));
+  const hugePngSize = fs.statSync(hugePng).size;
+  assert.ok(
+    hugePngSize > 3_400_000,
+    `Expected synthetic PNG > 3.4 MB to trigger upstream regex cliff, got ${hugePngSize}`
+  );
+
+  const cliImgPrompted = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        dshCtlPath,
+        "prompt",
+        cliCreated.session_id,
+        "Inspect huge screenshot",
+        "--image",
+        "./huge [1].png",
+        "--wait",
+        "15",
+      ],
+      { cwd: imgSubdir, env: testEnv, encoding: "utf8" }
+    )
+  );
+  assert.equal(cliImgPrompted.current_turn.status, "completed");
+  assert.match(
+    cliImgPrompted.current_turn.output,
+    /Received 1 image\(s\): image\/(webp|jpeg) \(bytes=(\d+)\)/
+  );
+  const compressedBytes = Number(
+    cliImgPrompted.current_turn.output.match(/bytes=(\d+)/)[1]
+  );
+  assert.ok(
+    compressedBytes > 0 && compressedBytes <= 3_000_000,
+    `Expected compressed image <= 3,000,000 bytes, got ${compressedBytes}`
+  );
+
+  // Test 11: Clear error when an oversized image cannot be compressed because no tools exist,
+  // and maxImageBytes=0 disables compression (pass-through).
+  const passthroughBlocks = await loadImageContentBlocks([hugePng], { maxImageBytes: 0 });
+  assert.equal(passthroughBlocks.length, 1);
+  assert.equal(passthroughBlocks[0].mimeType, "image/png");
+  assert.equal(
+    Buffer.from(passthroughBlocks[0].data, "base64").byteLength,
+    hugePngSize
+  );
+
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    await assert.rejects(
+      () => loadImageContentBlocks([hugePng], { maxImageBytes: 3_000_000 }),
+      /exceeds the safe ACP inline-image limit.*no supported image tool/
+    );
+  } finally {
+    process.env.PATH = savedPath;
+  }
+
+  // Test 12: DSH version parsing, semver comparison, and version-aware policy
+  const v029 = parseDshVersion("0.2.9");
+  const v030rc3 = parseDshVersion("0.3.0-rc.3");
+  const v030 = parseDshVersion("0.3.0");
+  assert.ok(compareSemver(v029, v030rc3) < 0);
+  assert.ok(compareSemver(v030rc3, v030) < 0);
+  assert.equal(resolveDshVersionPolicy(v029).inlineImageRegexBug, false);
+  assert.equal(resolveDshVersionPolicy(v029).maxInlineImageBytes, 0);
+  assert.equal(resolveDshVersionPolicy(v030rc3).inlineImageRegexBug, true);
+  assert.equal(resolveDshVersionPolicy(v030rc3).maxInlineImageBytes, 3_000_000);
+  assert.equal(resolveDshVersionPolicy(null).inlineImageRegexBug, true);
+  assert.equal(resolveDshVersionPolicy(v030rc3, { maxImageBytes: 0 }).maxInlineImageBytes, 0);
+
+  const legacySession = await callTool("dsh_session_create", {
+    cwd: fakeRepo,
+    label: "legacy-029",
+    env: { MOCK_DSH_VERSION: "0.2.9" },
+  });
+  assert.equal(legacySession.data.dsh_version, "0.2.9");
+  assert.equal(legacySession.data.max_inline_image_bytes, undefined);
+  await callTool("dsh_session_close", { session_id: legacySession.data.session_id });
+
   const cliClosed = JSON.parse(
     execFileSync(
       process.execPath,
@@ -320,7 +465,7 @@ try {
   proc.stdin.end();
   await new Promise((resolve) => proc.once("close", resolve));
 
-  console.log("ALL 9 INTEGRATION TESTS PASSED");
+  console.log("ALL 12 INTEGRATION TESTS PASSED");
 } finally {
   fs.rmSync(testRoot, { recursive: true, force: true });
 }
