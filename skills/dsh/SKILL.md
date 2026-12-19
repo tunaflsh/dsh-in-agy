@@ -8,7 +8,7 @@ description: >-
 
 Drive persistent `dsh --profile acp` sessions in any repository or isolated Git worktree using either:
 
-- **MCP tools (`dsh_mcp`)** in standard chats and MCP-enabled subagents: `dsh_session_create`, `dsh_prompt`, `dsh_wait`, `dsh_status`, `dsh_cancel`, `dsh_session_close`.
+- **MCP tools (`dsh_mcp`)** in standard chats and MCP-enabled subagents: `dsh_session_create`, `dsh_prompt`, `dsh_wait`, `dsh_status`, `dsh_cancel`, `dsh_session_close`, and `dsh_dashboard`.
 - **Companion CLI (`dsh-ctl`)** in `/swarm`, `/boost`, and `/teamwork` workers where Antigravity disables MCP access. Both `dsh_mcp` and `dsh-ctl` talk to the exact same shared Unix-socket daemon, so sessions created by `dsh-ctl` are visible to the parent or coordinator via `dsh_status` and `dsh_session_close`.
 
 ## Core Session Lifecycle
@@ -27,7 +27,7 @@ Drive persistent `dsh --profile acp` sessions in any repository or isolated Git 
    - **CLI:** `dsh-ctl prompt <session_id> "<prompt>" --wait 90`, or pass `-` to read multi-line prompts from stdin.
 4. **Handle long turns without timing out:**
    - If `current_turn.status === "running"`, call `dsh_wait` or `dsh-ctl wait <session_id> --wait 90` until `status` is `"completed"`, `"cancelled"`, or `"error"`.
-   - Use `dsh_status` or `dsh-ctl status <session_id>` for non-blocking progress, and `dsh_cancel` or `dsh-ctl cancel <session_id>` to stop a turn that goes off track.
+   - Use `dsh_status` or `dsh-ctl status <session_id>` for non-blocking progress and `context_usage` window metrics from ACP `usage_update` notifications, `dsh_dashboard` to open the live dashboard UI in the side pane or sidebar, and `dsh_cancel` or `dsh-ctl cancel <session_id>` to stop a turn that goes off track.
 5. **Verify and iterate in the same session:**
    - Inspect the returned `git.status_short`, `git.diff_stat`, and actual diff or test output.
    - If tests fail or review surfaces issues, send the failure output and requested fixes to the **same `session_id`** so `dsh` retains its prior context.

@@ -1,6 +1,20 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import { callDaemon } from "./socket-client.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DASHBOARD_URI = "ui://dsh/dashboard.html";
+const DASHBOARD_MIME = "text/html;profile=mcp-app";
+
+function readDashboardHtml() {
+  const htmlPath =
+    process.env.DSH_DASHBOARD_HTML ||
+    path.join(__dirname, "..", "ui", "dist", "dashboard.html");
+  return fs.readFileSync(htmlPath, "utf8");
+}
 
 const SERVER_INFO = {
   name: "dsh_mcp",
@@ -179,6 +193,53 @@ const TOOLS = [
       required: ["session_id"],
     },
   },
+  {
+    name: "dsh_dashboard",
+    title: "DSH Dashboard",
+    description:
+      "Open or refresh the live DSH sessions dashboard in the side pane or sidebar, showing active sessions, context window usage, tool activity, thoughts, output, and session controls.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Optional session ID to focus in the dashboard.",
+        },
+      },
+    },
+    _meta: {
+      ui: { resourceUri: DASHBOARD_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "DSH" },
+          { type: "global", title: "DSH" },
+        ],
+      },
+    },
+  },
+  {
+    name: "dsh_dashboard_state",
+    title: "DSH Dashboard State",
+    description:
+      "App-only live polling endpoint returning detailed DSH session state, context usage, turn history, tool events, thoughts, output, and stderr.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Optional session ID to fetch detailed state for.",
+        },
+        include_git: {
+          type: "boolean",
+          default: false,
+          description: "Include git status --short and git diff --stat when idle.",
+        },
+      },
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
 ];
 
 function send(msg) {
@@ -204,9 +265,146 @@ function toolJson(payload, isError = false) {
 
 const KNOWN_TOOLS = new Set(TOOLS.map((t) => t.name));
 
+function isDaemonOfflineError(err) {
+  return err?.code === "ENOENT" || err?.code === "ECONNREFUSED";
+}
+
+function summarizeSessionForDashboard(session) {
+  const turn = session.current_turn;
+  return {
+    session_id: session.session_id,
+    acp_session_id: session.acp_session_id,
+    label: session.label,
+    cwd: session.cwd,
+    state: session.state,
+    permission_mode: session.permission_mode,
+    isolated_home: session.isolated_home,
+    created_at: session.created_at,
+    last_activity_at: session.last_activity_at,
+    model: session.model,
+    reasoning_effort: session.reasoning_effort,
+    dsh_version: session.dsh_version,
+    context_usage: session.context_usage,
+    turn_count: session.turn_count,
+    current_turn: turn
+      ? {
+          turn_id: turn.turn_id,
+          status: turn.status,
+          stop_reason: turn.stop_reason,
+          error: turn.error,
+          elapsed_seconds: turn.elapsed_seconds,
+          last_event_at: turn.last_event_at,
+          tool_count: Array.isArray(turn.tool_events) ? turn.tool_events.length : 0,
+        }
+      : null,
+  };
+}
+
+async function handleDashboardTool(args = {}) {
+  const focusedSessionId =
+    typeof args.session_id === "string" && args.session_id.trim()
+      ? args.session_id.trim()
+      : null;
+  let daemonRunning = true;
+  let rawSessions = [];
+  let updatedAt = new Date().toISOString();
+
+  try {
+    const raw = await callDaemon("dsh_status", {}, { autoStart: false });
+    rawSessions = Array.isArray(raw?.sessions) ? raw.sessions : [];
+    if (raw?.server_time) updatedAt = raw.server_time;
+  } catch (err) {
+    if (isDaemonOfflineError(err)) {
+      daemonRunning = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const compactSessions = rawSessions.map(summarizeSessionForDashboard);
+  const runningCount = compactSessions.filter((s) => s.state === "running").length;
+  const summaryText = !daemonRunning
+    ? "DSH daemon is not running (0 active sessions). Start a session with dsh_session_create or dsh-ctl create."
+    : compactSessions.length === 0
+      ? "DSH dashboard ready (0 active sessions)."
+      : `DSH dashboard: ${compactSessions.length} session(s), ${runningCount} running.`;
+
+  return {
+    content: [{ type: "text", text: summaryText }],
+    structuredContent: {
+      daemon_running: daemonRunning,
+      focused_session_id: focusedSessionId,
+      sessions: compactSessions,
+      updated_at: updatedAt,
+    },
+    isError: false,
+  };
+}
+
+async function handleDashboardStateTool(args = {}) {
+  const sessionId =
+    typeof args.session_id === "string" && args.session_id.trim()
+      ? args.session_id.trim()
+      : null;
+  const daemonArgs = {
+    include_turns: true,
+    include_git: Boolean(args.include_git),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
+
+  let payload;
+  try {
+    const raw = await callDaemon("dsh_status", daemonArgs, { autoStart: false });
+    if (sessionId && raw && raw.session_id) {
+      payload = {
+        daemon_running: true,
+        sessions: [raw],
+        session: raw,
+        updated_at: raw.last_activity_at || new Date().toISOString(),
+      };
+    } else {
+      payload = {
+        daemon_running: true,
+        daemon_pid: raw?.daemon_pid,
+        sessions: Array.isArray(raw?.sessions) ? raw.sessions : [],
+        updated_at: raw?.server_time || new Date().toISOString(),
+      };
+    }
+  } catch (err) {
+    if (isDaemonOfflineError(err)) {
+      payload = {
+        daemon_running: false,
+        sessions: [],
+        updated_at: new Date().toISOString(),
+      };
+    } else if (sessionId && /Unknown dsh session_id/i.test(err?.message || "")) {
+      payload = {
+        daemon_running: true,
+        sessions: [],
+        missing_session_id: sessionId,
+        updated_at: new Date().toISOString(),
+      };
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    isError: false,
+  };
+}
+
 async function handleToolCall(name, args = {}) {
   if (!KNOWN_TOOLS.has(name)) {
     throw new Error(`Unknown tool: ${name}`);
+  }
+  if (name === "dsh_dashboard") {
+    return handleDashboardTool(args);
+  }
+  if (name === "dsh_dashboard_state") {
+    return handleDashboardStateTool(args);
   }
   const autoStart = name === "dsh_session_create";
   if (name === "dsh_status" && !args.session_id) {
@@ -214,7 +412,7 @@ async function handleToolCall(name, args = {}) {
       const payload = await callDaemon(name, args, { autoStart: false });
       return toolJson(payload);
     } catch (err) {
-      if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+      if (isDaemonOfflineError(err)) {
         return toolJson({ sessions: [], daemon_running: false });
       }
       throw err;
@@ -242,6 +440,7 @@ async function handleRequest(msg) {
         protocolVersion,
         capabilities: {
           tools: {},
+          resources: {},
         },
         serverInfo: SERVER_INFO,
       });
@@ -250,6 +449,41 @@ async function handleRequest(msg) {
 
     if (method === "ping") {
       sendResult(id, {});
+      return;
+    }
+
+    if (method === "resources/list") {
+      sendResult(id, {
+        resources: [
+          {
+            uri: DASHBOARD_URI,
+            name: "DSH Dashboard",
+            description:
+              "Live dashboard for DeepSeek Harness (dsh) ACP sessions, context usage, tool activity, and controls.",
+            mimeType: DASHBOARD_MIME,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      });
+      return;
+    }
+
+    if (method === "resources/read") {
+      if (params?.uri !== DASHBOARD_URI) {
+        sendError(id, -32602, `Unknown resource URI: ${params?.uri}`);
+        return;
+      }
+      const html = readDashboardHtml();
+      sendResult(id, {
+        contents: [
+          {
+            uri: DASHBOARD_URI,
+            mimeType: DASHBOARD_MIME,
+            text: html,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      });
       return;
     }
 

@@ -69,9 +69,18 @@ export async function dispatchTool(manager, name, args = {}) {
     case "dsh_status": {
       if (args.session_id) {
         const session = manager.getSession(args.session_id);
-        return session.snapshot(Boolean(args.include_git));
+        return session.snapshot(Boolean(args.include_git), {
+          includeTurns: Boolean(args.include_turns),
+        });
       }
-      return { sessions: await manager.listSnapshots() };
+      return {
+        sessions: await manager.listSnapshots({
+          includeTurns: Boolean(args.include_turns),
+          includeGit: Boolean(args.include_git),
+        }),
+        daemon_pid: process.pid,
+        server_time: new Date().toISOString(),
+      };
     }
 
     case "dsh_cancel": {

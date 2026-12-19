@@ -134,7 +134,11 @@ try {
     const res = await rpc("tools/call", { name, arguments: args });
     assert.ok(res.result, `Expected result for ${name}, got ${JSON.stringify(res)}`);
     const parsed = JSON.parse(res.result.content[0].text);
-    return { isError: Boolean(res.result.isError), data: parsed };
+    return {
+      isError: Boolean(res.result.isError),
+      data: parsed,
+      raw: res.result,
+    };
   }
 
   // Test 1: MCP initialize & tools/list
@@ -145,17 +149,28 @@ try {
   });
   assert.equal(initRes.result.protocolVersion, "2025-03-26");
   assert.equal(initRes.result.serverInfo.name, "dsh_mcp");
+  assert.ok(initRes.result.capabilities.resources, "Expected capabilities.resources");
 
   const listRes = await rpc("tools/list", {});
   const toolNames = listRes.result.tools.map((t) => t.name).sort();
   assert.deepEqual(toolNames, [
     "dsh_cancel",
+    "dsh_dashboard",
+    "dsh_dashboard_state",
     "dsh_prompt",
     "dsh_session_close",
     "dsh_session_create",
     "dsh_status",
     "dsh_wait",
   ]);
+  const dashboardTool = listRes.result.tools.find((t) => t.name === "dsh_dashboard");
+  assert.equal(dashboardTool._meta?.ui?.resourceUri, "ui://dsh/dashboard.html");
+  assert.deepEqual(
+    dashboardTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.map((e) => e.type).sort(),
+    ["aux_pane", "global"]
+  );
+  const dashboardStateTool = listRes.result.tools.find((t) => t.name === "dsh_dashboard_state");
+  assert.deepEqual(dashboardStateTool._meta?.ui?.visibility, ["app"]);
 
   // Test 2: Create isolated auto_allow session & run write task
   const created = await callTool("dsh_session_create", {
@@ -447,6 +462,77 @@ try {
   assert.equal(legacySession.data.max_inline_image_bytes, undefined);
   await callTool("dsh_session_close", { session_id: legacySession.data.session_id });
 
+  // Test 13: usage_update context tracking & MCP App dashboard resources/tools
+  const resList = await rpc("resources/list", {});
+  assert.ok(
+    Array.isArray(resList.result?.resources) &&
+      resList.result.resources.some(
+        (r) => r.uri === "ui://dsh/dashboard.html" && r.mimeType === "text/html;profile=mcp-app"
+      ),
+    "Expected ui://dsh/dashboard.html resource in resources/list"
+  );
+
+  const resRead = await rpc("resources/read", { uri: "ui://dsh/dashboard.html" });
+  const resItem = resRead.result?.contents?.[0];
+  assert.equal(resItem?.uri, "ui://dsh/dashboard.html");
+  assert.equal(resItem?.mimeType, "text/html;profile=mcp-app");
+  assert.ok(
+    typeof resItem?.text === "string" && resItem.text.includes("<!doctype html>"),
+    "Expected valid HTML content from resources/read"
+  );
+  assert.equal(/<link\b|<script\b[^>]*\bsrc=/i.test(resItem.text), false);
+
+  const badRead = await rpc("resources/read", { uri: "ui://dsh/unknown.html" });
+  assert.equal(badRead.error?.code, -32602);
+
+  // Verify context_usage & tool event metadata via live session
+  const dashStatus = await callTool("dsh_status", { session_id: cliCreated.session_id });
+  assert.equal(dashStatus.data.context_usage?.used, 12400);
+  assert.equal(dashStatus.data.context_usage?.size, 128000);
+  assert.equal(dashStatus.data.context_usage?.percent, 9.7);
+
+  // Verify tool_call preserves startedAt and inputPreview while recording finishedAt on update
+  const toolVerify = await callTool("dsh_prompt", {
+    session_id: cliCreated.session_id,
+    prompt: "WRITE_FILE verify tool metadata",
+    wait_seconds: 5,
+  });
+  const writeEvt = toolVerify.data.current_turn.tool_events.find(
+    (e) => e.toolCallId === "tc_write"
+  );
+  assert.ok(writeEvt, "Expected tc_write tool event");
+  assert.ok(writeEvt.startedAt, "Expected startedAt on tool event");
+  assert.ok(writeEvt.finishedAt, "Expected finishedAt on completed tool event");
+  assert.match(writeEvt.inputPreview, /output\.txt/);
+
+  // Verify dsh_dashboard (empty args {}) and dsh_dashboard_state return structuredContent
+  const dashOpen = await rpc("tools/call", { name: "dsh_dashboard", arguments: {} });
+  assert.equal(dashOpen.result.isError, false);
+  assert.equal(dashOpen.result.structuredContent?.daemon_running, true);
+  assert.ok(Array.isArray(dashOpen.result.structuredContent?.sessions));
+  const compactCli = dashOpen.result.structuredContent.sessions.find(
+    (s) => s.session_id === cliCreated.session_id
+  );
+  assert.ok(compactCli, "Expected cliCreated session in dsh_dashboard");
+  assert.equal(compactCli.context_usage?.percent, 9.7);
+  assert.equal(compactCli.current_turn?.output, undefined);
+
+  const dashState = await rpc("tools/call", {
+    name: "dsh_dashboard_state",
+    arguments: { include_git: false },
+  });
+  assert.equal(dashState.result.isError, false);
+  assert.equal(dashState.result.structuredContent?.daemon_running, true);
+  const fullCli = dashState.result.structuredContent.sessions.find(
+    (s) => s.session_id === cliCreated.session_id
+  );
+  assert.ok(fullCli, "Expected cliCreated session in dsh_dashboard_state");
+  assert.equal(fullCli.context_usage?.used, 12400);
+  assert.equal(fullCli.context_usage?.size, 128000);
+  assert.equal(fullCli.context_usage?.percent, 9.7);
+  assert.ok(Array.isArray(fullCli.turns) && fullCli.turns.length >= 2);
+  assert.ok(fullCli.turns.every((t) => typeof t.prompt_preview === "string"));
+
   const cliClosed = JSON.parse(
     execFileSync(
       process.execPath,
@@ -465,7 +551,7 @@ try {
   proc.stdin.end();
   await new Promise((resolve) => proc.once("close", resolve));
 
-  console.log("ALL 12 INTEGRATION TESTS PASSED");
+  console.log("ALL 13 INTEGRATION TESTS PASSED");
 } finally {
   fs.rmSync(testRoot, { recursive: true, force: true });
 }

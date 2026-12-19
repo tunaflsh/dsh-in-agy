@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Dashboard</title>
+    <style>/*__DSH_CSS__*/</style>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="header">
+        <div class="header-brand">
+          <h1 class="header-title">DSH Sessions</h1>
+          <div id="header-badges" class="header-badges"></div>
+        </div>
+        <div class="header-actions">
+          <div id="live-indicator" class="live">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">Connecting</span>
+          </div>
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button" title="Refresh now">
+            Refresh
+          </button>
+        </div>
+      </header>
+
+      <main id="workspace" class="workspace">
+        <section id="roster-pane" class="roster-pane" aria-label="DSH sessions">
+          <div id="roster-list" class="roster-list"></div>
+        </section>
+
+        <section id="inspector-pane" class="inspector-pane" aria-label="Session inspector">
+          <div id="inspector-empty" class="empty-state hidden"></div>
+
+          <div id="inspector-content" class="inspector-content hidden">
+            <div id="inspector-header" class="inspector-header"></div>
+            <div id="action-bar" class="action-bar"></div>
+            <div id="action-feedback" class="action-feedback hidden" role="status"></div>
+
+            <nav id="detail-tabs" class="tabs" role="tablist" aria-label="Session details">
+              <button class="tab active" data-tab="overview" role="tab" type="button">
+                Overview / Tools <span class="tab-count" id="count-tools"></span>
+              </button>
+              <button class="tab" data-tab="output" role="tab" type="button">
+                Output
+              </button>
+              <button class="tab" data-tab="thoughts" role="tab" type="button">
+                Thoughts
+              </button>
+              <button class="tab" data-tab="turns" role="tab" type="button">
+                Turns <span class="tab-count" id="count-turns"></span>
+              </button>
+              <button class="tab" data-tab="stderr" role="tab" type="button">
+                Stderr <span class="tab-count" id="count-stderr"></span>
+              </button>
+            </nav>
+
+            <div id="tab-panels" class="tab-panels">
+              <div id="panel-overview" class="tab-panel active" role="tabpanel"></div>
+              <div id="panel-output" class="tab-panel" role="tabpanel"></div>
+              <div id="panel-thoughts" class="tab-panel" role="tabpanel"></div>
+              <div id="panel-turns" class="tab-panel" role="tabpanel"></div>
+              <div id="panel-stderr" class="tab-panel" role="tabpanel"></div>
+            </div>
+
+            <form id="followup-form" class="composer">
+              <textarea
+                id="followup-input"
+                class="composer-input"
+                rows="2"
+                placeholder="Send a follow-up prompt to this session (Ctrl+Enter to send)..."
+              ></textarea>
+              <div class="composer-footer">
+                <span id="composer-hint" class="composer-hint">Starts asynchronously</span>
+                <button id="followup-send" class="btn btn-primary btn-sm" type="submit">
+                  Send Follow-up
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script>/*__DSH_JS__*/</script>
+  </body>
+</html>

@@ -217,6 +217,19 @@ rl.on("line", async (line) => {
       },
     });
 
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "usage_update",
+          used: 12400,
+          size: 128000,
+        },
+      },
+    });
+
     if (text.includes("SLOW_TASK")) {
       const timer = setTimeout(() => {
         activeTimers.delete(sid);
@@ -275,6 +288,7 @@ rl.on("line", async (line) => {
             title: "Write output.txt",
             kind: "edit",
             status: "in_progress",
+            rawInput: { path: "output.txt", content: `turn=${sess.history.length}\n` },
           },
         },
       });
@@ -341,6 +355,7 @@ rl.on("line", async (line) => {
             title: "read_file",
             kind: "other",
             status: "in_progress",
+            rawInput: { path: "README.md" },
           },
         },
       });

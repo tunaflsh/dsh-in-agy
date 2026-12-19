@@ -500,6 +500,23 @@ function truncateTail(str, maxChars) {
   return `[...truncated ${str.length - maxChars} chars...]\n` + str.slice(-maxChars);
 }
 
+function formatPreview(raw, maxChars = 240) {
+  if (raw === undefined || raw === null) return "";
+  let text;
+  if (typeof raw === "string") {
+    text = raw;
+  } else {
+    try {
+      text = JSON.stringify(raw);
+    } catch {
+      text = String(raw);
+    }
+  }
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return normalized.slice(0, Math.max(0, maxChars - 1)) + "…";
+}
+
 function parseExtraArgs(raw) {
   if (!raw) return [];
   const trimmed = raw.trim();
@@ -743,6 +760,7 @@ class AcpSession {
     this.dshVersionInfo = null;
     this.dshPolicy = resolveDshVersionPolicy(null);
     this.configOptions = [];
+    this.contextUsage = null;
     this.state = "starting"; // starting | idle | running | closed | error
     this.exitInfo = null;
 
@@ -1020,10 +1038,31 @@ class AcpSession {
 
   handleSessionUpdate(params) {
     const turn = this.activeTurn;
-    if (!turn) return;
     const update = params?.update || params || {};
     const kind = String(update.sessionUpdate || update.type || "");
     this.lastActivityMs = Date.now();
+
+    if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+      this.configOptions = update.configOptions;
+      return;
+    }
+
+    if (kind === "usage_update") {
+      const used = Number(update.used);
+      const size = Number(update.size);
+      if (Number.isFinite(used) && Number.isFinite(size) && size > 0) {
+        this.contextUsage = {
+          used,
+          size,
+          percent: Number(((used / size) * 100).toFixed(1)),
+          updated_at: new Date().toISOString(),
+        };
+        if (turn) turn.contextUsage = this.contextUsage;
+      }
+      return;
+    }
+
+    if (!turn) return;
     turn.lastEventAt = new Date().toISOString();
 
     if (
@@ -1041,33 +1080,55 @@ class AcpSession {
         turn.thoughts = truncateTail(turn.thoughts + text, MAX_THOUGHT_CHARS);
       }
     } else if (kind === "tool_call" || kind === "tool_call_update") {
+      const nowIso = new Date().toISOString();
+      const status = update.status || "";
+      const inputPreview =
+        update.rawInput !== undefined ? formatPreview(update.rawInput, 240) : "";
       const toolEvent = {
         event: kind,
         toolCallId: update.toolCallId || update.id || null,
         title: update.title || update.name || "",
         kind: update.kind || "",
-        status: update.status || "",
+        status,
+        startedAt: kind === "tool_call" ? nowIso : "",
+        finishedAt: status === "completed" || status === "failed" ? nowIso : "",
+        inputPreview,
       };
       const existingIdx = toolEvent.toolCallId
         ? turn.toolEvents.findIndex((e) => e.toolCallId === toolEvent.toolCallId)
         : -1;
       if (existingIdx >= 0) {
-        turn.toolEvents[existingIdx] = {
-          ...turn.toolEvents[existingIdx],
+        const existing = turn.toolEvents[existingIdx];
+        const merged = {
+          ...existing,
           ...Object.fromEntries(
             Object.entries(toolEvent).filter(([, v]) => v !== "" && v !== null)
           ),
         };
+        if (existing.startedAt) merged.startedAt = existing.startedAt;
+        if (!inputPreview && existing.inputPreview) merged.inputPreview = existing.inputPreview;
+        if ((status === "completed" || status === "failed") && !existing.finishedAt) {
+          merged.finishedAt = nowIso;
+        } else if (existing.finishedAt && status !== "completed" && status !== "failed") {
+          merged.finishedAt = existing.finishedAt;
+        }
+        turn.toolEvents[existingIdx] = merged;
       } else {
-        turn.toolEvents.push(toolEvent);
+        const cleanEvent = Object.fromEntries(
+          Object.entries(toolEvent).filter(([k, v]) =>
+            k === "toolCallId" || k === "title" || k === "kind" || k === "status" || k === "event"
+              ? true
+              : v !== "" && v !== null
+          )
+        );
+        if (!cleanEvent.startedAt) cleanEvent.startedAt = nowIso;
+        turn.toolEvents.push(cleanEvent);
         if (turn.toolEvents.length > MAX_TOOL_EVENTS) {
           turn.toolEvents.shift();
         }
       }
     } else if (kind === "plan") {
       turn.plan = update.entries || update.plan || update;
-    } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
-      this.configOptions = update.configOptions;
     }
   }
 
@@ -1180,6 +1241,7 @@ class AcpSession {
         toolEvents: [],
         permissionDecisions: [],
         plan: null,
+        contextUsage: null,
       };
 
       this.turns.push(turn);
@@ -1259,7 +1321,7 @@ class AcpSession {
     return true;
   }
 
-  async snapshot(includeGit = false) {
+  async snapshot(includeGit = false, options = {}) {
     const turn = this.activeTurn;
     const elapsedSeconds = turn
       ? Number(
@@ -1281,12 +1343,15 @@ class AcpSession {
       state: this.state,
       permission_mode: this.permissionMode,
       isolated_home: this.isolateHome,
+      created_at: this.createdAt,
+      last_activity_at: new Date(this.lastActivityMs).toISOString(),
       model: modelOption ? parseModelSelectionValue(modelOption.currentValue) : undefined,
       reasoning_effort: effortOption ? effortOption.currentValue : undefined,
       image_prompts_supported:
         this.agentCapabilities?.promptCapabilities?.image ?? undefined,
       dsh_version: this.dshPolicy.version || undefined,
       max_inline_image_bytes: this.dshPolicy.maxInlineImageBytes || undefined,
+      context_usage: this.contextUsage || undefined,
       turn_count: this.turns.length,
       agent_info: this.agentInfo || undefined,
       exit_info: this.exitInfo || undefined,
@@ -1306,6 +1371,24 @@ class AcpSession {
         : null,
       stderr_tail: this.stderrLines.length ? this.stderrLines.slice(-25) : undefined,
     };
+
+    if (options.includeTurns) {
+      result.turns = this.turns.slice(-25).map((t) => ({
+        turn_id: t.turnId,
+        prompt_preview: formatPreview(t.prompt, 240),
+        image_count: t.imageCount || 0,
+        status: t.status,
+        stop_reason: t.stopReason,
+        error: t.error,
+        started_at: t.startedAt,
+        finished_at: t.finishedAt,
+        elapsed_seconds: Number(
+          (((t.finishedAt ? Date.parse(t.finishedAt) : Date.now()) - t.startedMs) / 1000).toFixed(1)
+        ),
+        tool_count: t.toolEvents.length,
+        context_usage: t.contextUsage || undefined,
+      }));
+    }
 
     if (includeGit && (!turn || turn.status !== "running")) {
       result.git = await collectGitSummary(this.cwd);
@@ -1417,10 +1500,10 @@ export class AcpSessionManager {
     return session;
   }
 
-  async listSnapshots() {
+  async listSnapshots(options = {}) {
     const out = [];
     for (const session of this.sessions.values()) {
-      out.push(await session.snapshot(false));
+      out.push(await session.snapshot(Boolean(options.includeGit), options));
     }
     return out;
   }
