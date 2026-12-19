@@ -18,7 +18,7 @@ function readDashboardHtml() {
 
 const SERVER_INFO = {
   name: "dsh_mcp",
-  version: "1.0.1",
+  version: "1.1.0",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([

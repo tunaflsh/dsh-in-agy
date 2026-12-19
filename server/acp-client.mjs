@@ -863,7 +863,7 @@ class AcpSession {
           protocolVersion: 1,
           clientInfo: {
             name: "antigravity-dsh-mcp",
-            version: "1.0.1",
+            version: "1.1.0",
           },
           clientCapabilities: {
             fs: {

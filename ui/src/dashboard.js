@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
-const app = new App({ name: "DSH Dashboard", version: "1.0.0" }, {});
+const app = new App({ name: "DSH Dashboard", version: "1.1.0" }, {});
 
 const state = {
   daemonRunning: true,
